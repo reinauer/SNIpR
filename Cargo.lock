@@ -675,6 +675,9 @@ dependencies = [
 [[package]]
 name = "sni-router-common"
 version = "0.1.0"
+dependencies = [
+ "aya",
+]
 
 [[package]]
 name = "sni-router-ebpf"

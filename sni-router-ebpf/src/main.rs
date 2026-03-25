@@ -1,262 +1,433 @@
-//! eBPF TC-ingress classifier — Phase 1: SNI observation.
+//! eBPF TC classifier — Phase 2: SNI-based DNAT routing.
 //!
-//! Attaches to a network interface's ingress qdisc.  For every TCP segment
-//! arriving on port 443 that begins with a TLS ClientHello, the program
-//! extracts the SNI hostname and writes an `SniEvent` to the perf ring buffer.
-//! The packet is always returned with TC_ACT_OK (observer only, no drops).
+//! Two programs in one object:
 //!
-//! Kernel requirements: Linux 5.7+ (aya TC API), 5.15+ recommended.
+//! - **sni_tc** (ingress): For TCP port-443 traffic, checks the conntrack map
+//!   for an existing DNAT decision.  On a miss, parses the TLS ClientHello to
+//!   extract the SNI hostname, looks it up in the route map, inserts conntrack
+//!   entries (forward + reverse), and rewrites the destination IP/port.
 //!
-//! Build:
-//!   cargo +nightly build --release -Z build-std=core \
-//!         --target bpfel-unknown-none --package sni-router-ebpf
+//! - **sni_egress_tc** (egress): Performs reverse SNAT on return traffic from
+//!   backend containers, rewriting the source back to the original destination
+//!   the client connected to.
+//!
+//! **Known limitation (TCP SYN gap):** The SYN packet arrives before the
+//! ClientHello, so it cannot be DNATed.  For connections where the SYN must
+//! reach the backend, a userspace shim or sk_lookup program (Phase 4) is
+//! required for the initial handshake.  Post-handshake packets are handled
+//! entirely in kernel via the conntrack map.
 
 #![no_std]
 #![no_main]
 
-use aya_ebpf::{bindings::TC_ACT_OK, macros::{classifier, map}, maps::PerfEventArray, programs::TcContext};
-use sni_router_common::{SniEvent, MAX_SNI_LEN};
+use aya_ebpf::{
+    bindings::TC_ACT_OK,
+    macros::{classifier, map},
+    maps::{HashMap, LruHashMap, PerfEventArray},
+    programs::TcContext,
+};
+use sni_router_common::*;
 
 // ─── Protocol constants ──────────────────────────────────────────────────────
 
 const ETH_HDR_LEN: usize = 14;
 const ETH_P_IP: u16 = 0x0800;
-
 const IPPROTO_TCP: u8 = 6;
 
 const TLS_CONTENT_HANDSHAKE: u8 = 0x16;
 const TLS_HT_CLIENT_HELLO: u8 = 0x01;
-
 const TLS_EXT_SNI: u16 = 0x0000;
 
 const PORT_HTTPS: u16 = 443;
 
-// Upper bounds used to keep the BPF verifier's range tracker happy.
-const MAX_SESSION_ID_LEN: usize = 32;  // RFC 5246: 0–32
+const MAX_SESSION_ID_LEN: usize = 32;
 const MAX_CIPHER_SUITE_LEN: usize = 512;
 const MAX_COMP_METHODS_LEN: usize = 8;
 const MAX_EXTENSIONS: usize = 32;
 
-// ─── BPF map ─────────────────────────────────────────────────────────────────
+/// BPF_F_PSEUDO_HDR (0x10) — tell l4_csum_replace that the changed field is
+/// part of the TCP/UDP pseudo-header (i.e. an IP address).
+const F_PSEUDO_HDR_4: u64 = 0x10 | 4;
+
+// ─── BPF maps ────────────────────────────────────────────────────────────────
 
 #[map(name = "SNI_EVENTS")]
 static SNI_EVENTS: PerfEventArray<SniEvent> = PerfEventArray::new(0);
 
-// ─── Entry point ─────────────────────────────────────────────────────────────
+/// Hostname → backend mapping, populated by userspace.
+#[map(name = "SNI_ROUTES")]
+static SNI_ROUTES: HashMap<SniRouteKey, Backend> = HashMap::with_max_entries(256, 0);
+
+/// Connection-tracking table.  Keyed by TCP 4-tuple.  Contains both forward
+/// entries (client→host, used by ingress DNAT) and reverse entries
+/// (backend→client, used by egress SNAT).  LRU eviction keeps stale
+/// connections from filling the map.
+#[map(name = "CONNTRACK")]
+static CONNTRACK: LruHashMap<ConnTrackKey, ConnTrackEntry> =
+    LruHashMap::with_max_entries(65536, 0);
+
+// ─── Ingress entry point ─────────────────────────────────────────────────────
 
 #[classifier]
-pub fn sni_tc(ctx: TcContext) -> i32 {
-    // We are purely an observer — always pass the packet on regardless of
-    // whether we successfully parsed an SNI.
-    let _ = try_parse_sni(&ctx);
+pub fn sni_tc(mut ctx: TcContext) -> i32 {
+    let _ = handle_ingress(&mut ctx);
     TC_ACT_OK as i32
 }
 
-// ─── Parser ──────────────────────────────────────────────────────────────────
-
-/// Returns `Some(())` when an SNI was found and emitted.
-/// Returns `None` for any parse error, non-matching traffic, etc.
-///
-/// All `ctx.load::<T>(offset)` calls map to `bpf_skb_load_bytes`, a kernel
-/// helper that performs bounds checking at runtime.  The BPF verifier accepts
-/// this helper unconditionally, so we don't need to prove statically that
-/// offsets are in-bounds — we just propagate the `Err` through `?`.
-///
-/// The explicit sanity bounds on variable-length fields (session ID, cipher
-/// suites, etc.) serve the verifier's *value range* tracker: without them the
-/// verifier can't prove that the running offset stays within sane limits.
 #[inline(always)]
-fn try_parse_sni(ctx: &TcContext) -> Option<()> {
-
-    // ── 1. Ethernet ──────────────────────────────────────────────────────────
-    //
-    // We only handle plain DIX Ethernet frames (no 802.1Q VLAN tags).
-    // ether_type is at byte offset 12.
+fn handle_ingress(ctx: &mut TcContext) -> Option<()> {
+    // ── Parse Ethernet / IPv4 / TCP ──────────────────────────────────────
     let ether_type: u16 = u16::from_be(ctx.load(12).ok()?);
     if ether_type != ETH_P_IP {
         return None;
     }
 
-    // ── 2. IPv4 ──────────────────────────────────────────────────────────────
-
-    let ip_off = ETH_HDR_LEN; // 14
-    // First byte of IPv4 header: version (high nibble) + IHL (low nibble).
+    let ip_off = ETH_HDR_LEN;
     let ip_ver_ihl: u8 = ctx.load(ip_off).ok()?;
     let ip_hdr_len = ((ip_ver_ihl & 0x0f) as usize) * 4;
-    if ip_hdr_len < 20 { return None; } // Malformed
+    if ip_hdr_len < 20 {
+        return None;
+    }
 
     let ip_proto: u8 = ctx.load(ip_off + 9).ok()?;
     if ip_proto != IPPROTO_TCP {
         return None;
     }
 
-    // Source and destination addresses (network byte order in packet → host
-    // order in the event so userspace can pass directly to Ipv4Addr::from()).
     let src_ip: u32 = u32::from_be(ctx.load(ip_off + 12).ok()?);
     let dst_ip: u32 = u32::from_be(ctx.load(ip_off + 16).ok()?);
 
-    // ── 3. TCP ───────────────────────────────────────────────────────────────
-
     let tcp_off = ip_off + ip_hdr_len;
-
     let src_port: u16 = u16::from_be(ctx.load(tcp_off).ok()?);
     let dst_port: u16 = u16::from_be(ctx.load(tcp_off + 2).ok()?);
+
     if dst_port != PORT_HTTPS {
         return None;
     }
 
-    // Data offset is the high nibble of byte 12 of the TCP header.
-    let tcp_doff_byte: u8 = ctx.load(tcp_off + 12).ok()?;
-    let tcp_hdr_len = ((tcp_doff_byte >> 4) as usize) * 4;
-    if tcp_hdr_len < 20 { return None; }
-
-    // ── 4. TLS Record Layer ──────────────────────────────────────────────────
-    //
-    // We are looking at the very first application-layer bytes of the TCP
-    // stream.  If this is the initial ClientHello the payload starts right
-    // after the TCP header.  Fragmented ClientHellos are NOT handled here
-    // (Phase 4 concern).
-
-    let mut off = tcp_off + tcp_hdr_len;
-
-    // Record header: content_type (1) | legacy_version (2) | length (2) = 5 B
-    let content_type: u8 = ctx.load(off).ok()?;
-    if content_type != TLS_CONTENT_HANDSHAKE {
-        return None; // Not a TLS handshake record
-    }
-    off += 1;
-    // Skip legacy_version (2 bytes) — we accept any TLS 1.x hello.
-    off += 2;
-    // Record length — not needed for parsing, skip.
-    off += 2;
-
-    // ── 5. TLS Handshake Header ──────────────────────────────────────────────
-    //
-    // handshake_type (1) | length (3) = 4 bytes
-
-    let handshake_type: u8 = ctx.load(off).ok()?;
-    if handshake_type != TLS_HT_CLIENT_HELLO {
-        return None; // Could be ServerHello, CertificateRequest, etc.
-    }
-    off += 1;
-    off += 3; // 24-bit handshake length (not needed for forward parsing)
-
-    // ── 6. ClientHello Body ──────────────────────────────────────────────────
-    //
-    // client_version (2) | random (32) | session_id_length (1) | session_id
-    // | cipher_suites_length (2) | cipher_suites
-    // | compression_methods_length (1) | compression_methods
-    // | extensions_length (2) | extensions
-
-    off += 2;  // client_version
-    off += 32; // random
-
-    // Session ID: 0–32 bytes, length prefix is 1 byte.
-    let sid_len: u8 = ctx.load(off).ok()?;
-    off += 1;
-    if sid_len as usize > MAX_SESSION_ID_LEN { return None; }
-    off += sid_len as usize;
-
-    // Cipher suites: length prefix is 2 bytes (byte count, not suite count).
-    let cs_len: u16 = u16::from_be(ctx.load(off).ok()?);
-    off += 2;
-    if cs_len as usize > MAX_CIPHER_SUITE_LEN { return None; }
-    off += cs_len as usize;
-
-    // Compression methods: length prefix is 1 byte.
-    let cm_len: u8 = ctx.load(off).ok()?;
-    off += 1;
-    if cm_len as usize > MAX_COMP_METHODS_LEN { return None; }
-    off += cm_len as usize;
-
-    // Extensions block: 2-byte total length prefix, then extension entries.
-    // We don't use the total length for parsing; we rely on per-extension
-    // lengths and the loop bound.
-    off += 2; // skip extensions_length
-
-    // ── 7. Walk TLS Extensions ───────────────────────────────────────────────
-    //
-    // Each extension:  type (2) | length (2) | data (length bytes)
-    //
-    // The loop is bounded by MAX_EXTENSIONS so the BPF verifier can
-    // statically verify termination.
-
-    for _ in 0..MAX_EXTENSIONS {
-        let ext_type: u16 = u16::from_be(ctx.load(off).ok()?);
-        off += 2;
-        let ext_len: u16 = u16::from_be(ctx.load(off).ok()?);
-        off += 2;
-
-        if ext_type == TLS_EXT_SNI {
-            return parse_sni_ext(ctx, off, src_ip, dst_ip, src_port);
-        }
-
-        // Not the SNI extension — skip its data.
-        if ext_len > 4096 { return None; } // Sanity / verifier range hint
-        off += ext_len as usize;
-    }
-
-    // ClientHello had no SNI extension (e.g. raw IP connection or old client).
-    None
-}
-
-// ─── SNI Extension Parser ────────────────────────────────────────────────────
-
-/// Parses the server_name extension payload starting at `off` and emits a
-/// perf event.
-///
-/// Extension payload layout (RFC 6066 §3):
-///   server_name_list_length (2)
-///   name_type               (1)   — 0x00 = host_name
-///   name_length             (2)
-///   name                    (name_length bytes)
-#[inline(always)]
-fn parse_sni_ext(
-    ctx: &TcContext,
-    mut off: usize,
-    src_ip: u32,
-    dst_ip: u32,
-    src_port: u16,
-) -> Option<()> {
-    off += 2; // server_name_list_length — not needed
-
-    let name_type: u8 = ctx.load(off).ok()?;
-    off += 1;
-    if name_type != 0x00 {
-        return None; // Only host_name (0) is defined by RFC 6066
-    }
-
-    let name_len_raw: u16 = u16::from_be(ctx.load(off).ok()?);
-    off += 2;
-
-    // Clamp to MAX_SNI_LEN so we never overflow the hostname array.
-    let name_len = (name_len_raw as usize).min(MAX_SNI_LEN);
-    if name_len == 0 { return None; }
-
-    let mut event = SniEvent {
+    // ── Conntrack lookup (fast path for established flows) ───────────────
+    let ct_key = ConnTrackKey {
         src_ip,
         dst_ip,
         src_port,
-        hostname_len: name_len as u16,
-        hostname: [0u8; 256],
+        dst_port,
     };
 
-    // Copy hostname bytes one at a time.  The bound (MAX_SNI_LEN iterations)
-    // keeps the verifier happy; the `if i >= name_len { break; }` guard
-    // ensures we stop early.
-    for i in 0..MAX_SNI_LEN {
-        if i >= name_len {
-            break;
+    if let Some(ct_ptr) = CONNTRACK.get_ptr(&ct_key) {
+        let ct = unsafe { &*ct_ptr };
+        if ct.backend_ip != 0 {
+            do_dnat(ctx, ip_off, tcp_off, dst_ip, dst_port, ct.backend_ip, ct.backend_port);
+            return Some(());
         }
-        event.hostname[i] = ctx.load::<u8>(off + i).ok()?;
     }
 
+    // ── Slow path: parse TLS ClientHello for SNI ─────────────────────────
+    let tcp_doff_byte: u8 = ctx.load(tcp_off + 12).ok()?;
+    let tcp_hdr_len = ((tcp_doff_byte >> 4) as usize) * 4;
+    if tcp_hdr_len < 20 {
+        return None;
+    }
+
+    let tls_off = tcp_off + tcp_hdr_len;
+
+    let mut event = SniEvent::zeroed();
+    event.src_ip = src_ip;
+    event.dst_ip = dst_ip;
+    event.src_port = src_port;
+
+    if extract_sni(ctx, tls_off, &mut event).is_none() {
+        return None; // Not a ClientHello or parse error — pass through silently
+    }
+
+    // ── Route lookup ─────────────────────────────────────────────────────
+    // Reinterpret the event's hostname buffer as a SniRouteKey (same layout).
+    let route_key = unsafe { &*(event.hostname.as_ptr() as *const SniRouteKey) };
+
+    if let Some(backend_ptr) = SNI_ROUTES.get_ptr(route_key) {
+        let backend = unsafe { &*backend_ptr };
+
+        event.backend_ip = backend.ip;
+        event.backend_port = backend.port;
+
+        // Insert forward conntrack entry (for subsequent ingress packets).
+        let fwd_entry = ConnTrackEntry {
+            orig_dst_ip: dst_ip,
+            orig_dst_port: dst_port,
+            backend_ip: backend.ip,
+            backend_port: backend.port,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let _ = CONNTRACK.insert(&ct_key, &fwd_entry, 0);
+
+        // Insert reverse conntrack entry (for egress SNAT).
+        let rev_key = ConnTrackKey {
+            src_ip: backend.ip,
+            dst_ip: src_ip,
+            src_port: backend.port,
+            dst_port: src_port,
+        };
+        let _ = CONNTRACK.insert(&rev_key, &fwd_entry, 0);
+
+        // DNAT this packet.
+        do_dnat(ctx, ip_off, tcp_off, dst_ip, dst_port, backend.ip, backend.port);
+    }
+
+    // Emit perf event (with or without route match).
     SNI_EVENTS.output(ctx, &event, 0);
 
     Some(())
 }
 
-// ─── Panic handler (required for no_std) ─────────────────────────────────────
+// ─── Egress entry point ──────────────────────────────────────────────────────
+
+#[classifier]
+pub fn sni_egress_tc(mut ctx: TcContext) -> i32 {
+    let _ = handle_egress(&mut ctx);
+    TC_ACT_OK as i32
+}
+
+#[inline(always)]
+fn handle_egress(ctx: &mut TcContext) -> Option<()> {
+    let ether_type: u16 = u16::from_be(ctx.load(12).ok()?);
+    if ether_type != ETH_P_IP {
+        return None;
+    }
+
+    let ip_off = ETH_HDR_LEN;
+    let ip_ver_ihl: u8 = ctx.load(ip_off).ok()?;
+    let ip_hdr_len = ((ip_ver_ihl & 0x0f) as usize) * 4;
+    if ip_hdr_len < 20 {
+        return None;
+    }
+
+    let ip_proto: u8 = ctx.load(ip_off + 9).ok()?;
+    if ip_proto != IPPROTO_TCP {
+        return None;
+    }
+
+    let src_ip: u32 = u32::from_be(ctx.load(ip_off + 12).ok()?);
+    let dst_ip: u32 = u32::from_be(ctx.load(ip_off + 16).ok()?);
+
+    let tcp_off = ip_off + ip_hdr_len;
+    let src_port: u16 = u16::from_be(ctx.load(tcp_off).ok()?);
+    let dst_port: u16 = u16::from_be(ctx.load(tcp_off + 2).ok()?);
+
+    // Reverse conntrack lookup: is this a return packet from a DNATed backend?
+    let ct_key = ConnTrackKey {
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+    };
+
+    if let Some(ct_ptr) = CONNTRACK.get_ptr(&ct_key) {
+        let ct = unsafe { &*ct_ptr };
+        // SNAT: rewrite source from backend to the original destination the
+        // client connected to.
+        do_snat(ctx, ip_off, tcp_off, src_ip, src_port, ct.orig_dst_ip, ct.orig_dst_port);
+    }
+
+    Some(())
+}
+
+// ─── DNAT / SNAT helpers ─────────────────────────────────────────────────────
+
+/// Rewrite destination IP + port and fix checksums (IP header + TCP).
+#[inline(always)]
+fn do_dnat(
+    ctx: &mut TcContext,
+    ip_off: usize,
+    tcp_off: usize,
+    old_ip: u32,
+    old_port: u16,
+    new_ip: u32,
+    new_port: u16,
+) {
+    let _ = do_dnat_inner(ctx, ip_off, tcp_off, old_ip, old_port, new_ip, new_port);
+}
+
+#[inline(always)]
+fn do_dnat_inner(
+    ctx: &mut TcContext,
+    ip_off: usize,
+    tcp_off: usize,
+    old_ip: u32,
+    old_port: u16,
+    new_ip: u32,
+    new_port: u16,
+) -> Option<()> {
+    let old_ip_be = old_ip.to_be();
+    let new_ip_be = new_ip.to_be();
+
+    // Rewrite destination IP (offset 16 in IPv4 header).
+    ctx.store(ip_off + 16, &new_ip_be, 0).ok()?;
+    ctx.l3_csum_replace(ip_off + 10, old_ip_be as u64, new_ip_be as u64, 4).ok()?;
+    ctx.l4_csum_replace(tcp_off + 16, old_ip_be as u64, new_ip_be as u64, F_PSEUDO_HDR_4)
+        .ok()?;
+
+    // Rewrite destination port (offset 2 in TCP header).
+    if old_port != new_port {
+        let old_port_be = old_port.to_be();
+        let new_port_be = new_port.to_be();
+        ctx.store(tcp_off + 2, &new_port_be, 0).ok()?;
+        ctx.l4_csum_replace(tcp_off + 16, old_port_be as u64, new_port_be as u64, 2).ok()?;
+    }
+
+    Some(())
+}
+
+/// Rewrite source IP + port and fix checksums (reverse of DNAT).
+#[inline(always)]
+fn do_snat(
+    ctx: &mut TcContext,
+    ip_off: usize,
+    tcp_off: usize,
+    old_ip: u32,
+    old_port: u16,
+    new_ip: u32,
+    new_port: u16,
+) {
+    let _ = do_snat_inner(ctx, ip_off, tcp_off, old_ip, old_port, new_ip, new_port);
+}
+
+#[inline(always)]
+fn do_snat_inner(
+    ctx: &mut TcContext,
+    ip_off: usize,
+    tcp_off: usize,
+    old_ip: u32,
+    old_port: u16,
+    new_ip: u32,
+    new_port: u16,
+) -> Option<()> {
+    let old_ip_be = old_ip.to_be();
+    let new_ip_be = new_ip.to_be();
+
+    // Rewrite source IP (offset 12 in IPv4 header).
+    ctx.store(ip_off + 12, &new_ip_be, 0).ok()?;
+    ctx.l3_csum_replace(ip_off + 10, old_ip_be as u64, new_ip_be as u64, 4).ok()?;
+    ctx.l4_csum_replace(tcp_off + 16, old_ip_be as u64, new_ip_be as u64, F_PSEUDO_HDR_4)
+        .ok()?;
+
+    // Rewrite source port (offset 0 in TCP header).
+    if old_port != new_port {
+        let old_port_be = old_port.to_be();
+        let new_port_be = new_port.to_be();
+        ctx.store(tcp_off, &new_port_be, 0).ok()?;
+        ctx.l4_csum_replace(tcp_off + 16, old_port_be as u64, new_port_be as u64, 2).ok()?;
+    }
+
+    Some(())
+}
+
+// ─── TLS SNI extraction ─────────────────────────────────────────────────────
+
+/// Parse TLS ClientHello starting at `tls_off` and fill `event.hostname` +
+/// `event.hostname_len`.  Returns `Some(())` on success.
+#[inline(always)]
+fn extract_sni(ctx: &TcContext, mut off: usize, event: &mut SniEvent) -> Option<()> {
+    // TLS Record Layer: content_type (1) | version (2) | length (2)
+    let content_type: u8 = ctx.load(off).ok()?;
+    if content_type != TLS_CONTENT_HANDSHAKE {
+        return None;
+    }
+    off += 5;
+
+    // Handshake header: type (1) | length (3)
+    let hs_type: u8 = ctx.load(off).ok()?;
+    if hs_type != TLS_HT_CLIENT_HELLO {
+        return None;
+    }
+    off += 4;
+
+    // ClientHello: client_version (2) + random (32) = 34
+    off += 34;
+
+    // Session ID (1-byte length prefix, 0-32 bytes)
+    let sid_len: u8 = ctx.load(off).ok()?;
+    off += 1;
+    if sid_len as usize > MAX_SESSION_ID_LEN {
+        return None;
+    }
+    off += sid_len as usize;
+
+    // Cipher suites (2-byte length prefix)
+    let cs_len: u16 = u16::from_be(ctx.load(off).ok()?);
+    off += 2;
+    if cs_len as usize > MAX_CIPHER_SUITE_LEN {
+        return None;
+    }
+    off += cs_len as usize;
+
+    // Compression methods (1-byte length prefix)
+    let cm_len: u8 = ctx.load(off).ok()?;
+    off += 1;
+    if cm_len as usize > MAX_COMP_METHODS_LEN {
+        return None;
+    }
+    off += cm_len as usize;
+
+    // Extensions (2-byte total length prefix, then entries)
+    off += 2;
+
+    // Walk extensions looking for SNI (type 0x0000).
+    for _ in 0..MAX_EXTENSIONS {
+        let ext_type: u16 = u16::from_be(ctx.load(off).ok()?);
+        let ext_len: u16 = u16::from_be(ctx.load(off + 2).ok()?);
+        off += 4;
+
+        if ext_type == TLS_EXT_SNI {
+            return parse_sni_payload(ctx, off, event);
+        }
+
+        if ext_len > 4096 {
+            return None;
+        }
+        off += ext_len as usize;
+    }
+
+    None
+}
+
+/// Parse the server_name extension payload and copy the hostname into `event`.
+/// Also lowercases the hostname for case-insensitive route lookup.
+#[inline(always)]
+fn parse_sni_payload(ctx: &TcContext, mut off: usize, event: &mut SniEvent) -> Option<()> {
+    off += 2; // server_name_list_length
+
+    let name_type: u8 = ctx.load(off).ok()?;
+    off += 1;
+    if name_type != 0x00 {
+        return None;
+    }
+
+    let name_len_raw: u16 = u16::from_be(ctx.load(off).ok()?);
+    off += 2;
+
+    let name_len = (name_len_raw as usize).min(MAX_SNI_LEN);
+    if name_len == 0 {
+        return None;
+    }
+
+    event.hostname_len = name_len as u16;
+
+    // Copy hostname bytes, lowercasing ASCII A-Z → a-z.
+    for i in 0..MAX_SNI_LEN {
+        if i >= name_len {
+            break;
+        }
+        let mut b: u8 = ctx.load(off + i).ok()?;
+        if b >= b'A' && b <= b'Z' {
+            b += 32;
+        }
+        event.hostname[i] = b;
+    }
+
+    Some(())
+}
+
+// ─── Panic handler ───────────────────────────────────────────────────────────
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
