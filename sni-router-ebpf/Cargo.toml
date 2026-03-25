@@ -1,0 +1,22 @@
+[package]
+name = "sni-router-ebpf"
+version = "0.1.0"
+edition = "2021"
+autobins = false
+
+# Build as a cdylib so the linker emits a BPF ELF object.
+[lib]
+name = "sni_router_ebpf"
+path = "src/main.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+aya-ebpf = { version = "0.1", features = [] }
+aya-log-ebpf = "0.1"
+sni-router-common = { path = "../sni-router-common" }
+
+# ---- Nightly / build-std notes ----
+# Build with:
+#   cargo +nightly build --release -Z build-std=core \
+#         --target bpfel-unknown-none \
+#         --package sni-router-ebpf

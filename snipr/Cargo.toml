@@ -1,0 +1,19 @@
+[package]
+name = "snipr"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "snipr"
+path = "src/main.rs"
+
+[dependencies]
+aya               = { version = "0.13", features = ["async_tokio"] }
+aya-log           = "0.2"
+sni-router-common = { path = "../sni-router-common", features = ["user"] }
+anyhow            = "1"
+bytes             = "1"
+clap              = { version = "4", features = ["derive"] }
+log               = "0.4"
+env_logger        = "0.11"
+tokio             = { version = "1", features = ["macros", "rt", "rt-multi-thread", "net", "signal"] }

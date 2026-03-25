@@ -1,0 +1,11 @@
+[package]
+name = "sni-router-common"
+version = "0.1.0"
+edition = "2021"
+
+# This crate is used from both no_std (eBPF) and std (userspace) contexts.
+# No dependencies needed — just plain repr(C) types.
+
+[features]
+# Enable std-requiring code (e.g. unsafe impl for aya userspace maps).
+user = []

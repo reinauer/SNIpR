@@ -1,0 +1,11 @@
+[workspace]
+members = [
+    "snipr",
+    "sni-router-common",
+    "sni-router-ebpf",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
