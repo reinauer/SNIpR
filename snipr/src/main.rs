@@ -138,6 +138,43 @@ struct RunArgs {
 
 // ─── Config file ─────────────────────────────────────────────────────────────
 
+/// Per-route value: either a simple "IP:PORT" string or an extended table
+/// with optional `proxy_protocol` override.
+///
+/// ```toml
+/// [routes]
+/// "example.com" = "172.17.0.2:443"
+/// "other.org" = { backend = "172.17.0.3:8443", proxy_protocol = true }
+/// ```
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RouteValue {
+    Simple(String),
+    Extended {
+        backend: String,
+        #[serde(default)]
+        proxy_protocol: bool,
+    },
+}
+
+impl RouteValue {
+    fn backend_str(&self) -> &str {
+        match self {
+            RouteValue::Simple(s) => s,
+            RouteValue::Extended { backend, .. } => backend,
+        }
+    }
+
+    /// Resolve per-route proxy_protocol: explicit setting wins, otherwise
+    /// fall back to the global default.
+    fn proxy_protocol(&self, global_default: bool) -> bool {
+        match self {
+            RouteValue::Simple(_) => global_default,
+            RouteValue::Extended { proxy_protocol, .. } => *proxy_protocol,
+        }
+    }
+}
+
 /// TOML config file format:
 ///
 /// ```toml
@@ -145,13 +182,13 @@ struct RunArgs {
 ///
 /// [routes]
 /// "example.com" = "172.17.0.2:443"
-/// "other.org" = "172.17.0.3:8443"
+/// "other.org" = { backend = "172.17.0.3:8443", proxy_protocol = true }
 /// ```
 #[derive(serde::Deserialize, Default)]
 struct ConfigFile {
     default_route: Option<String>,
     #[serde(default)]
-    routes: StdHashMap<String, String>,
+    routes: StdHashMap<String, RouteValue>,
 }
 
 #[derive(Subcommand)]
@@ -162,6 +199,9 @@ enum RouteCmd {
         hostname: String,
         /// Backend address (e.g. 172.17.0.2:443).
         backend: String,
+        /// Send PROXY protocol v1 header for this route.
+        #[arg(long)]
+        proxy_protocol: bool,
     },
     /// Remove an SNI route.
     Del {
@@ -234,14 +274,15 @@ fn hostname_from_key(key: &SniRouteKey) -> &str {
 }
 
 /// Look up a route by exact match, then wildcard (*.suffix).
+/// Returns (ip, port, proxy_protocol).
 fn lookup_route(
     routes: &AyaHashMap<MapData, SniRouteKey, Backend>,
     sni: &str,
-) -> Option<(IpAddr, u16)> {
+) -> Option<(IpAddr, u16, bool)> {
     // Exact match.
     let key = make_route_key(sni);
     if let Ok(b) = routes.get(&key, 0) {
-        return Some((ip_from_bytes(&b.ip, b.family), b.port));
+        return Some((ip_from_bytes(&b.ip, b.family), b.port, b.proxy_protocol != 0));
     }
     // Wildcard: try *.suffix for each dot position.
     let mut hostname = sni;
@@ -250,7 +291,7 @@ fn lookup_route(
         let wildcard = format!("*{}", &hostname[dot_pos..]);
         let key = make_route_key(&wildcard);
         if let Ok(b) = routes.get(&key, 0) {
-            return Some((ip_from_bytes(&b.ip, b.family), b.port));
+            return Some((ip_from_bytes(&b.ip, b.family), b.port, b.proxy_protocol != 0));
         }
         hostname = &hostname[dot_pos + 1..];
     }
@@ -267,14 +308,18 @@ fn open_pinned_routes(pin_path: &Path) -> Result<AyaHashMap<MapData, SniRouteKey
     Ok(AyaHashMap::try_from(aya::maps::Map::HashMap(map_data))?)
 }
 
-fn cmd_route_add(pin_path: &Path, hostname: &str, backend_str: &str) -> Result<()> {
+fn cmd_route_add(pin_path: &Path, hostname: &str, backend_str: &str, proxy_protocol: bool) -> Result<()> {
     let (ip, port) = parse_backend_addr(backend_str)?;
     let mut routes = open_pinned_routes(pin_path)?;
     let key = make_route_key(&hostname.to_ascii_lowercase());
     let (ip_bytes, family) = ip_to_bytes(ip);
-    let backend = Backend { ip: ip_bytes, port, family, _pad: 0 };
+    let backend = Backend { ip: ip_bytes, port, family, proxy_protocol: u8::from(proxy_protocol) };
     routes.insert(key, backend, 0)?;
-    println!("added: {} -> {}:{}", hostname.to_ascii_lowercase(), ip, port);
+    println!(
+        "added: {} -> {}:{}{}",
+        hostname.to_ascii_lowercase(), ip, port,
+        if proxy_protocol { " [proxy-protocol]" } else { "" },
+    );
     Ok(())
 }
 
@@ -292,7 +337,8 @@ fn cmd_route_list(pin_path: &Path) -> Result<()> {
     for result in routes.iter() {
         let (key, backend) = result?;
         let ip = ip_from_bytes(&backend.ip, backend.family);
-        println!("  {} -> {}:{}", hostname_from_key(&key), ip, backend.port);
+        let pp = if backend.proxy_protocol != 0 { " [proxy-protocol]" } else { "" };
+        println!("  {} -> {}:{}{}", hostname_from_key(&key), ip, backend.port, pp);
         count += 1;
     }
     if count == 0 {
@@ -514,7 +560,7 @@ async fn handle_connection(
     client_addr: SocketAddr,
     routes: &AyaHashMap<MapData, SniRouteKey, Backend>,
     default_route: Option<(IpAddr, u16)>,
-    proxy_protocol: bool,
+    global_proxy_protocol: bool,
     maps: &ProxyMaps,
 ) -> Result<()> {
     ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
@@ -527,14 +573,20 @@ async fn handle_connection(
     let sni = parse_sni_from_bytes(&hello);
 
     // Route lookup: exact match, then wildcard (*.suffix), then default.
-    let (backend_ip, backend_port) = if let Some(ref sni) = sni {
+    // Per-route proxy_protocol overrides the global flag; default_route
+    // uses the global flag.
+    let (backend_ip, backend_port, proxy_protocol) = if let Some(ref sni) = sni {
         match lookup_route(routes, sni) {
-            Some((ip, port)) => (ip, port),
-            None => default_route
-                .with_context(|| format!("no route for {sni}"))?,
+            Some((ip, port, pp)) => (ip, port, pp),
+            None => {
+                let (ip, port) = default_route
+                    .with_context(|| format!("no route for {sni}"))?;
+                (ip, port, global_proxy_protocol)
+            }
         }
     } else {
-        default_route.context("no SNI in ClientHello and no default route")?
+        let (ip, port) = default_route.context("no SNI in ClientHello and no default route")?;
+        (ip, port, global_proxy_protocol)
     };
 
     let backend_addr = SocketAddr::new(backend_ip, backend_port);
@@ -649,24 +701,26 @@ async fn cmd_run(args: RunArgs, pin_path: &Path) -> Result<()> {
         )?;
 
         // Routes from config file.
-        for (hostname, backend_str) in &cfg.routes {
-            let (ip, port) = parse_backend_addr(backend_str)
+        for (hostname, route_val) in &cfg.routes {
+            let (ip, port) = parse_backend_addr(route_val.backend_str())
                 .with_context(|| format!("config: invalid backend for {hostname}"))?;
+            let pp = route_val.proxy_protocol(args.proxy_protocol);
             let host = hostname.to_ascii_lowercase();
-            info!("Route (config): {host} -> {ip}:{port}");
+            info!("Route (config): {host} -> {ip}:{port}{}", if pp { " [PP]" } else { "" });
             let key = make_route_key(&host);
             let (ip_bytes, family) = ip_to_bytes(ip);
-            let backend = Backend { ip: ip_bytes, port, family, _pad: 0 };
+            let backend = Backend { ip: ip_bytes, port, family, proxy_protocol: u8::from(pp) };
             sni_routes.insert(key, backend, 0)?;
         }
 
         // Routes from CLI flags (override config on conflict).
+        let pp_byte = u8::from(args.proxy_protocol);
         for route_str in &args.routes {
             let (hostname, ip, port) = parse_route_flag(route_str)?;
-            info!("Route (cli): {hostname} -> {ip}:{port}");
+            info!("Route (cli): {hostname} -> {ip}:{port}{}", if args.proxy_protocol { " [PP]" } else { "" });
             let key = make_route_key(&hostname);
             let (ip_bytes, family) = ip_to_bytes(ip);
-            let backend = Backend { ip: ip_bytes, port, family, _pad: 0 };
+            let backend = Backend { ip: ip_bytes, port, family, proxy_protocol: pp_byte };
             sni_routes.insert(key, backend, 0)?;
         }
     }
@@ -979,6 +1033,11 @@ async fn sync_container_route(docker: &Docker, pin_path: &Path, id: &str, add: b
         .and_then(|p| p.parse().ok())
         .unwrap_or(443);
 
+    let proxy_protocol: bool = labels
+        .get("snipr.proxy_protocol")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
+
     // Find the container's first IPv4 address.
     let ip_str = info
         .network_settings
@@ -1028,7 +1087,7 @@ async fn sync_container_route(docker: &Docker, pin_path: &Path, id: &str, add: b
                 ip: ip_bytes,
                 port,
                 family,
-                _pad: 0,
+                proxy_protocol: u8::from(proxy_protocol),
             };
             if routes.insert(key, backend, 0).is_ok() {
                 println!("  [docker] route: {host} -> {ip}:{port}");
@@ -1049,8 +1108,8 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Run(args) => cmd_run(args, &cli.pin_path).await,
-        Commands::Route(RouteCmd::Add { hostname, backend }) => {
-            cmd_route_add(&cli.pin_path, &hostname, &backend)
+        Commands::Route(RouteCmd::Add { hostname, backend, proxy_protocol }) => {
+            cmd_route_add(&cli.pin_path, &hostname, &backend, proxy_protocol)
         }
         Commands::Route(RouteCmd::Del { hostname }) => {
             cmd_route_del(&cli.pin_path, &hostname)

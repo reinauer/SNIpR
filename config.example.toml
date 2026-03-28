@@ -6,8 +6,15 @@
 # Default backend for connections with no matching route or missing SNI.
 # default_route = "172.17.0.2:443"
 
-# SNI routes: hostname = "ip:port"
+# SNI routes: hostname = "ip:port" or { backend = "ip:port", proxy_protocol = true }
+#
+# Simple format — proxy_protocol inherits from the --proxy-protocol flag:
+#   "example.com" = "172.17.0.2:443"
+#
+# Extended format — per-route proxy_protocol override:
+#   "other.org" = { backend = "172.17.0.3:8443", proxy_protocol = true }
+
 [routes]
 "example.com" = "172.17.0.2:443"
-"other.org" = "172.17.0.3:8443"
+"other.org" = { backend = "172.17.0.3:8443", proxy_protocol = true }
 # "blog.example.com" = "172.17.0.4:443"

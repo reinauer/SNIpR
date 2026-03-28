@@ -69,7 +69,8 @@ pub struct Backend {
     pub ip: [u8; 16],
     pub port: u16,
     pub family: u8,
-    pub _pad: u8,
+    /// Whether to send a PROXY protocol v1 header for this backend (0=off, 1=on).
+    pub proxy_protocol: u8,
 }
 const _: () = assert!(core::mem::size_of::<Backend>() == 20);
 
