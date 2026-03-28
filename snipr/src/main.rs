@@ -13,9 +13,10 @@ use std::{
     os::fd::AsFd,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 use anyhow::{bail, Context, Result};
@@ -34,8 +35,15 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     signal,
-    sync::Mutex,
+    sync::{Mutex, Semaphore},
+    time::timeout,
 };
+
+// ─── Constants ───────────────────────────────────────────────────────────────
+
+const HELLO_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_MAX_CONNECTIONS: usize = 8192;
 
 // ─── CLI ─────────────────────────────────────────────────────────────────────
 
@@ -59,16 +67,21 @@ struct Args {
     #[arg(short = 'r', long = "route", value_name = "HOST=IP:PORT")]
     routes: Vec<String>,
 
-    /// Enable sockmap-accelerated proxy mode.  Listens on --listen-port,
-    /// terminates the TCP handshake, reads the ClientHello to extract SNI,
-    /// connects to the backend, then hands both sockets to BPF for
-    /// kernel-only data transfer via sockmap.
+    /// Enable sockmap-accelerated proxy mode.
     #[arg(long)]
     proxy: bool,
 
     /// Listen address for proxy mode.
     #[arg(long, default_value = "0.0.0.0:443")]
     listen: SocketAddr,
+
+    /// Default backend for connections with no matching route (IP:PORT).
+    #[arg(long, value_name = "IP:PORT")]
+    default_route: Option<String>,
+
+    /// Maximum concurrent proxy connections.
+    #[arg(long, default_value_t = DEFAULT_MAX_CONNECTIONS)]
+    max_connections: usize,
 
     /// Only show SNI matching this hostname (substring match).
     #[arg(short, long)]
@@ -96,6 +109,15 @@ fn parse_route(s: &str) -> Result<(String, Ipv4Addr, u16)> {
     Ok((hostname.to_ascii_lowercase(), ip, port))
 }
 
+fn parse_backend_addr(s: &str) -> Result<(Ipv4Addr, u16)> {
+    let (ip_str, port_str) = s
+        .rsplit_once(':')
+        .with_context(|| format!("invalid address: {s:?} (expected IP:PORT)"))?;
+    let ip: Ipv4Addr = ip_str.parse()?;
+    let port: u16 = port_str.parse()?;
+    Ok((ip, port))
+}
+
 fn make_route_key(hostname: &str) -> SniRouteKey {
     let mut key = SniRouteKey {
         hostname: [0u8; HOSTNAME_KEY_LEN],
@@ -113,44 +135,57 @@ fn parse_sni_from_bytes(data: &[u8]) -> Option<String> {
     if data.len() < 43 || data[0] != 0x16 {
         return None;
     }
-    let mut off = 5; // skip TLS record header
 
-    if *data.get(off)? != 0x01 {
+    // Validate TLS record length.
+    let record_len = u16::from_be_bytes([*data.get(3)?, *data.get(4)?]) as usize;
+    if record_len < 38 || data.len() < 5 + record_len {
+        return None;
+    }
+    let record = &data[5..5 + record_len];
+
+    if *record.get(0)? != 0x01 {
         return None; // not ClientHello
     }
-    off += 4; // handshake type + length
+    let mut off = 4; // handshake type + length
 
     off += 34; // client version + random
 
-    // Session ID
-    let sid_len = *data.get(off)? as usize;
+    // Session ID (0-32 bytes)
+    let sid_len = *record.get(off)? as usize;
+    if sid_len > 32 {
+        return None;
+    }
     off += 1 + sid_len;
 
     // Cipher suites
-    let cs_len = u16::from_be_bytes([*data.get(off)?, *data.get(off + 1)?]) as usize;
+    let cs_len = u16::from_be_bytes([*record.get(off)?, *record.get(off + 1)?]) as usize;
     off += 2 + cs_len;
 
     // Compression methods
-    let cm_len = *data.get(off)? as usize;
+    let cm_len = *record.get(off)? as usize;
     off += 1 + cm_len;
 
-    // Extensions total length
-    let _ext_total = u16::from_be_bytes([*data.get(off)?, *data.get(off + 1)?]) as usize;
+    // Extensions total length — use as loop bound.
+    let ext_total = u16::from_be_bytes([*record.get(off)?, *record.get(off + 1)?]) as usize;
     off += 2;
+    let ext_end = (off + ext_total).min(record.len());
 
     // Walk extensions
-    while off + 4 <= data.len() {
-        let ext_type = u16::from_be_bytes([data[off], data[off + 1]]);
-        let ext_len = u16::from_be_bytes([data[off + 2], data[off + 3]]) as usize;
+    while off + 4 <= ext_end {
+        let ext_type = u16::from_be_bytes([record[off], record[off + 1]]);
+        let ext_len = u16::from_be_bytes([record[off + 2], record[off + 3]]) as usize;
         off += 4;
 
-        if ext_type == 0x0000 {
+        if ext_type == 0x0000 && ext_len >= 5 {
             // SNI: list_len(2) + name_type(1) + name_len(2) + name
-            let sni_off = off + 3; // skip list_len + name_type
+            let name_type = *record.get(off + 2)?;
+            if name_type != 0x00 {
+                return None; // not host_name
+            }
             let name_len =
-                u16::from_be_bytes([*data.get(sni_off)?, *data.get(sni_off + 1)?]) as usize;
-            let name_start = sni_off + 2;
-            let name = data.get(name_start..name_start + name_len)?;
+                u16::from_be_bytes([*record.get(off + 3)?, *record.get(off + 4)?]) as usize;
+            let name_start = off + 5;
+            let name = record.get(name_start..name_start + name_len)?;
             return String::from_utf8(name.to_vec())
                 .ok()
                 .map(|s| s.to_lowercase());
@@ -160,6 +195,44 @@ fn parse_sni_from_bytes(data: &[u8]) -> Option<String> {
     }
 
     None
+}
+
+/// Read the full TLS record from the client.  Handles the case where the
+/// ClientHello spans multiple TCP segments.
+async fn read_client_hello(client: &mut TcpStream) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; 16384];
+
+    // Read at least the 5-byte TLS record header.
+    let mut total = 0usize;
+    while total < 5 {
+        let n = client.read(&mut buf[total..]).await?;
+        if n == 0 {
+            bail!("client closed before sending TLS record header");
+        }
+        total += n;
+    }
+
+    // Validate and extract record length.
+    if buf[0] != 0x16 {
+        bail!("not a TLS handshake (content_type=0x{:02x})", buf[0]);
+    }
+    let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    let needed = 5 + record_len;
+    if needed > buf.len() {
+        buf.resize(needed, 0);
+    }
+
+    // Read remaining bytes of the TLS record.
+    while total < needed {
+        let n = client.read(&mut buf[total..needed]).await?;
+        if n == 0 {
+            bail!("client closed mid-ClientHello ({total}/{needed} bytes)");
+        }
+        total += n;
+    }
+
+    buf.truncate(needed);
+    Ok(buf)
 }
 
 // ─── Sockmap peer key helper ─────────────────────────────────────────────────
@@ -188,7 +261,49 @@ struct ProxyMaps {
     peer_lookup: Mutex<AyaHashMap<aya::maps::MapData, SockPeerKey, u32>>,
 }
 
-static CONN_ID: AtomicU32 = AtomicU32::new(0);
+static CONN_ID: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard that removes sockmap entries on drop (covers early returns,
+/// panics, and task cancellation).
+struct MapGuard<'a> {
+    maps: &'a ProxyMaps,
+    client_key: u32,
+    backend_key: u32,
+    client_peer: SockPeerKey,
+    backend_peer: SockPeerKey,
+}
+
+impl<'a> MapGuard<'a> {
+    fn new(
+        maps: &'a ProxyMaps,
+        client_key: u32,
+        backend_key: u32,
+        client_peer: SockPeerKey,
+        backend_peer: SockPeerKey,
+    ) -> Self {
+        Self {
+            maps,
+            client_key,
+            backend_key,
+            client_peer,
+            backend_peer,
+        }
+    }
+}
+
+impl Drop for MapGuard<'_> {
+    fn drop(&mut self) {
+        // Use try_lock to avoid deadlock if we're in a panic during a lock.
+        if let Ok(mut sp) = self.maps.sock_pair.try_lock() {
+            let _ = sp.remove(&self.client_key);
+            let _ = sp.remove(&self.backend_key);
+        }
+        if let Ok(mut pl) = self.maps.peer_lookup.try_lock() {
+            let _ = pl.remove(&self.client_peer);
+            let _ = pl.remove(&self.backend_peer);
+        }
+    }
+}
 
 // ─── Connection handler ──────────────────────────────────────────────────────
 
@@ -196,38 +311,53 @@ async fn handle_connection(
     mut client: TcpStream,
     client_addr: SocketAddr,
     routes: &StdHashMap<String, (Ipv4Addr, u16)>,
+    default_route: Option<(Ipv4Addr, u16)>,
     maps: &ProxyMaps,
 ) -> Result<()> {
-    // 1. Read ClientHello (first TCP segment — up to 16 KB).
-    let mut buf = vec![0u8; 16384];
-    let n = client.read(&mut buf).await?;
-    if n == 0 {
-        bail!("client closed before sending data");
-    }
-    let hello = &buf[..n];
+    // 1. Read ClientHello with timeout.
+    let hello = timeout(HELLO_READ_TIMEOUT, read_client_hello(&mut client))
+        .await
+        .map_err(|_| anyhow::anyhow!("timeout reading ClientHello"))??;
 
     // 2. Parse SNI.
-    let sni = parse_sni_from_bytes(hello).context("no SNI in ClientHello")?;
+    let sni = parse_sni_from_bytes(&hello);
 
-    // 3. Look up route.
-    let &(backend_ip, backend_port) = routes
-        .get(&sni)
-        .with_context(|| format!("no route for {sni}"))?;
+    // 3. Look up route (with default fallback).
+    let (backend_ip, backend_port) = if let Some(ref sni) = sni {
+        if let Some(&backend) = routes.get(sni) {
+            backend
+        } else if let Some(default) = default_route {
+            default
+        } else {
+            bail!("no route for {sni}");
+        }
+    } else if let Some(default) = default_route {
+        default
+    } else {
+        bail!("no SNI in ClientHello and no default route");
+    };
 
-    // 4. Connect to backend.
+    // 4. Connect to backend with timeout.
     let backend_addr = SocketAddrV4::new(backend_ip, backend_port);
-    let mut backend = TcpStream::connect(backend_addr).await
-        .with_context(|| format!("connect to backend {backend_addr}"))?;
+    let mut backend = timeout(
+        BACKEND_CONNECT_TIMEOUT,
+        TcpStream::connect(backend_addr),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timeout connecting to backend {backend_addr}"))?
+    .with_context(|| format!("connect to backend {backend_addr}"))?;
 
     // 5. Insert both sockets into sockmap BEFORE writing ClientHello.
-    //    This ensures the backend's response is redirected by BPF.
     let client_local = client.local_addr()?;
     let backend_local = backend.local_addr()?;
     let backend_remote = backend.peer_addr()?;
 
-    let conn_id = CONN_ID.fetch_add(1, Ordering::Relaxed);
+    let conn_id = (CONN_ID.fetch_add(1, Ordering::Relaxed) % (u32::MAX as u64 / 2)) as u32;
     let client_key = conn_id * 2;
     let backend_key = conn_id * 2 + 1;
+
+    let client_peer = sock_peer_key(client_local, client_addr);
+    let backend_peer = sock_peer_key(backend_local, backend_remote);
 
     {
         let mut sp = maps.sock_pair.lock().await;
@@ -238,28 +368,28 @@ async fn handle_connection(
     }
     {
         let mut pl = maps.peer_lookup.lock().await;
-        // Client socket identity → backend key
-        pl.insert(sock_peer_key(client_local, client_addr), backend_key, 0)
+        pl.insert(client_peer, backend_key, 0)
             .context("insert client peer lookup")?;
-        // Backend socket identity → client key
-        pl.insert(sock_peer_key(backend_local, backend_remote), client_key, 0)
+        pl.insert(backend_peer, client_key, 0)
             .context("insert backend peer lookup")?;
     }
 
-    // 6. Forward the ClientHello to the backend (normal write — not intercepted
-    //    by sk_skb since sk_skb only handles received data, not sendmsg).
-    backend.write_all(hello).await?;
+    // RAII guard ensures map cleanup on all exit paths.
+    let _guard = MapGuard::new(maps, client_key, backend_key, client_peer, backend_peer);
 
+    // 6. Forward the ClientHello to the backend.
+    backend.write_all(&hello).await?;
+
+    let sni_display = sni.as_deref().unwrap_or("<no SNI>");
     println!(
-        "  {:<45}  {:<40}  → {}:{}",
-        format!("{} → {}", client_addr, client_local),
-        sni,
+        "  {:<45}  {:<40}  -> {}:{}",
+        format!("{} -> {}", client_addr, client_local),
+        sni_display,
         backend_ip,
         backend_port,
     );
 
     // 7. Park until one side closes.  All data flows through BPF.
-    //    FIN/RST are TCP control messages that bypass sk_skb and wake us.
     let mut d1 = [0u8; 1];
     let mut d2 = [0u8; 1];
     tokio::select! {
@@ -267,18 +397,7 @@ async fn handle_connection(
         _ = backend.read(&mut d2) => {},
     }
 
-    // 8. Cleanup maps.
-    {
-        let mut sp = maps.sock_pair.lock().await;
-        let _ = sp.remove(&client_key);
-        let _ = sp.remove(&backend_key);
-    }
-    {
-        let mut pl = maps.peer_lookup.lock().await;
-        let _ = pl.remove(&sock_peer_key(client_local, client_addr));
-        let _ = pl.remove(&sock_peer_key(backend_local, backend_remote));
-    }
-
+    // _guard drops here, cleaning up maps.
     Ok(())
 }
 
@@ -288,6 +407,14 @@ async fn handle_connection(
 async fn main() -> Result<()> {
     env_logger::init();
     let args = Args::parse();
+
+    // ── Parse default route ──────────────────────────────────────────────
+    let default_route = args
+        .default_route
+        .as_deref()
+        .map(parse_backend_addr)
+        .transpose()
+        .context("invalid --default-route")?;
 
     // ── Load BPF object ──────────────────────────────────────────────────
     let bpf_bytes = std::fs::read(&args.bpf)
@@ -310,7 +437,7 @@ async fn main() -> Result<()> {
 
         for route_str in &args.routes {
             let (hostname, ip, port) = parse_route(route_str)?;
-            info!("Route: {} → {}:{}", hostname, ip, port);
+            info!("Route: {} -> {}:{}", hostname, ip, port);
             let key = make_route_key(&hostname);
             let backend = Backend {
                 ip: u32::from(ip),
@@ -320,6 +447,10 @@ async fn main() -> Result<()> {
             sni_routes.insert(key, backend, 0)?;
             route_table.insert(hostname, (ip, port));
         }
+    }
+
+    if let Some((ip, port)) = default_route {
+        info!("Default route: -> {}:{}", ip, port);
     }
 
     // ── Attach TC classifiers (monitoring) ────────────────────────────────
@@ -351,7 +482,6 @@ async fn main() -> Result<()> {
 
     // ── Proxy mode: attach sockmap programs + start listener ─────────────
     let proxy_maps = if args.proxy {
-        // Take ownership of sockmap-related maps.
         let sock_pair_map = bpf
             .take_map("SOCK_PAIR")
             .context("Map 'SOCK_PAIR' not found")?;
@@ -363,7 +493,6 @@ async fn main() -> Result<()> {
             .context("Map 'PEER_LOOKUP' not found")?;
         let peer_lookup: AyaHashMap<_, SockPeerKey, u32> = AyaHashMap::try_from(peer_map)?;
 
-        // Attach stream_parser + stream_verdict to the SockHash.
         let parser: &mut SkSkb = bpf
             .program_mut("snipr_stream_parser")
             .context("BPF program 'snipr_stream_parser' not found")?
@@ -428,6 +557,10 @@ async fn main() -> Result<()> {
                     }
                 };
 
+                if events.lost > 0 {
+                    warn!("CPU {cpu_id}: lost {} perf events", events.lost);
+                }
+
                 for i in 0..events.read {
                     let raw = &buffers[i];
                     if raw.len() < mem::size_of::<SniEvent>() {
@@ -458,7 +591,7 @@ async fn main() -> Result<()> {
 
                     let backend_str = if event.backend_ip != 0 {
                         format!(
-                            "→ {}:{}",
+                            "-> {}:{}",
                             Ipv4Addr::from(event.backend_ip),
                             event.backend_port
                         )
@@ -466,7 +599,7 @@ async fn main() -> Result<()> {
                         "(no route)".to_string()
                     };
 
-                    let conn = format!("{}:{} → {}:{}", src, event.src_port, dst, 443);
+                    let conn = format!("{}:{} -> {}:{}", src, event.src_port, dst, 443);
                     println!("  {:<45}  {:<40}  {}", conn, sni, backend_str);
                 }
             }
@@ -476,9 +609,14 @@ async fn main() -> Result<()> {
     // ── Proxy listener ───────────────────────────────────────────────────
     if let Some(maps) = proxy_maps {
         let route_table = Arc::new(route_table);
-        let listener = TcpListener::bind(args.listen).await
+        let semaphore = Arc::new(Semaphore::new(args.max_connections));
+        let listener = TcpListener::bind(args.listen)
+            .await
             .with_context(|| format!("bind proxy listener on {}", args.listen))?;
-        info!("Proxy listening on {}", args.listen);
+        info!(
+            "Proxy listening on {} (max {} connections)",
+            args.listen, args.max_connections
+        );
 
         tokio::spawn(async move {
             loop {
@@ -490,13 +628,25 @@ async fn main() -> Result<()> {
                     }
                 };
 
+                let permit = match semaphore.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        warn!("connection limit reached, rejecting {addr}");
+                        drop(stream);
+                        continue;
+                    }
+                };
+
                 let routes = route_table.clone();
                 let maps = maps.clone();
 
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(stream, addr, &routes, &maps).await {
+                    if let Err(e) =
+                        handle_connection(stream, addr, &routes, default_route, &maps).await
+                    {
                         warn!("{addr}: {e}");
                     }
+                    drop(permit); // release connection slot
                 });
             }
         });

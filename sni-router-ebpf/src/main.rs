@@ -335,11 +335,20 @@ fn do_snat_inner(
 /// `event.hostname_len`.  Returns `Some(())` on success.
 #[inline(always)]
 fn extract_sni(ctx: &TcContext, mut off: usize, event: &mut SniEvent) -> Option<()> {
+    let tls_start = off;
+
     // TLS Record Layer: content_type (1) | version (2) | length (2)
     let content_type: u8 = ctx.load(off).ok()?;
     if content_type != TLS_CONTENT_HANDSHAKE {
         return None;
     }
+
+    // Validate TLS record length.
+    let record_len: u16 = u16::from_be(ctx.load(off + 3).ok()?);
+    if record_len < 38 || record_len > 16384 {
+        return None;
+    }
+    let record_end = tls_start + 5 + record_len as usize;
     off += 5;
 
     // Handshake header: type (1) | length (3)
@@ -376,11 +385,21 @@ fn extract_sni(ctx: &TcContext, mut off: usize, event: &mut SniEvent) -> Option<
     }
     off += cm_len as usize;
 
-    // Extensions (2-byte total length prefix, then entries)
+    // Extensions total length — use as upper bound for the walk.
+    let ext_total: u16 = u16::from_be(ctx.load(off).ok()?);
     off += 2;
+    if ext_total as usize > 8192 {
+        return None; // Sanity / verifier range hint
+    }
+    let ext_end = off + ext_total as usize;
+    // Also clamp to the TLS record boundary.
+    let ext_end = if ext_end > record_end { record_end } else { ext_end };
 
     // Walk extensions looking for SNI (type 0x0000).
     for _ in 0..MAX_EXTENSIONS {
+        if off + 4 > ext_end {
+            break;
+        }
         let ext_type: u16 = u16::from_be(ctx.load(off).ok()?);
         let ext_len: u16 = u16::from_be(ctx.load(off + 2).ok()?);
         off += 4;
@@ -389,9 +408,6 @@ fn extract_sni(ctx: &TcContext, mut off: usize, event: &mut SniEvent) -> Option<
             return parse_sni_payload(ctx, off, event);
         }
 
-        if ext_len > 4096 {
-            return None;
-        }
         off += ext_len as usize;
     }
 
