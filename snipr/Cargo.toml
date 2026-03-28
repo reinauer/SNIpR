@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 [package]
 name = "snipr"
 version = "0.1.0"

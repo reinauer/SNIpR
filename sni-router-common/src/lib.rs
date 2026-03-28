@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause
 //! Types shared between the eBPF kernel program and the userspace loader.
 //!
 //! Must compile in both `no_std` (eBPF) and `std` (userspace) environments.

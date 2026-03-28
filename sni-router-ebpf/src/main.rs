@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause
 //! eBPF TC classifier — dual-stack SNI-based DNAT routing.
 //!
 //! Supports both IPv4 and IPv6.  All IP addresses are stored as [u8; 16]

@@ -273,3 +273,9 @@ make install-tools
 # Build everything
 make all
 ```
+
+## License
+
+Copyright (c) 2026 Stefan Reinauer. All rights reserved.
+
+This project is licensed under the [BSD 2-Clause License](LICENSE).

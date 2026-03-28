@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause
 //! snipr — eBPF-based SNI router with sockmap-accelerated proxy.
 //!
 //! Usage:
