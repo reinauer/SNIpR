@@ -113,6 +113,18 @@ pub struct SockPeerKey {
 }
 const _: () = assert!(core::mem::size_of::<SockPeerKey>() == 44);
 
+// ─── Stats counter indices (BPF PerCpuArray) ────────────────────────────────
+
+pub const STAT_PACKETS_SEEN: u32 = 0;
+pub const STAT_CONNTRACK_HIT: u32 = 1;
+pub const STAT_SNI_PARSED: u32 = 2;
+pub const STAT_SNI_PARSE_FAIL: u32 = 3;
+pub const STAT_ROUTE_MATCH: u32 = 4;
+pub const STAT_ROUTE_MISS: u32 = 5;
+pub const STAT_DNAT_DONE: u32 = 6;
+pub const STAT_SNAT_DONE: u32 = 7;
+pub const NUM_STATS: u32 = 8;
+
 // ─── aya::Pod impls (userspace only) ─────────────────────────────────────────
 
 #[cfg(feature = "user")]

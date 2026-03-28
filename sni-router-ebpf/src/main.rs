@@ -54,6 +54,17 @@ static SOCK_PAIR: SockHash<u32> = SockHash::with_max_entries(65536, 0);
 #[map(name = "PEER_LOOKUP")]
 static PEER_LOOKUP: HashMap<SockPeerKey, u32> = HashMap::with_max_entries(65536, 0);
 
+/// Per-CPU counters for observability. Pinned so `snipr stats` can read them.
+#[map(name = "STATS")]
+static STATS: PerCpuArray<u64> = PerCpuArray::pinned(NUM_STATS, 0);
+
+#[inline(always)]
+fn stat_inc(idx: u32) {
+    if let Some(v) = STATS.get_ptr_mut(idx) {
+        unsafe { *v += 1 };
+    }
+}
+
 // ─── Parsed header info ─────────────────────────────────────────────────────
 
 struct Hdr {
@@ -117,6 +128,7 @@ pub fn sni_tc(mut ctx: TcContext) -> i32 {
 fn handle_ingress(ctx: &mut TcContext) -> Option<()> {
     let hdr = parse_headers(ctx)?;
     if hdr.dst_port != PORT_HTTPS { return None; }
+    stat_inc(STAT_PACKETS_SEEN);
 
     // ── Conntrack fast path ──────────────────────────────────────────────
     let ct_key = ConnTrackKey {
@@ -129,6 +141,8 @@ fn handle_ingress(ctx: &mut TcContext) -> Option<()> {
     if let Some(ct_ptr) = CONNTRACK.get_ptr(&ct_key) {
         let ct = unsafe { &*ct_ptr };
         if ct.backend_ip != [0u8; 16] {
+            stat_inc(STAT_CONNTRACK_HIT);
+            stat_inc(STAT_DNAT_DONE);
             do_dnat(ctx, &hdr, &ct.backend_ip, ct.backend_port, ct.family);
             return Some(());
         }
@@ -140,7 +154,6 @@ fn handle_ingress(ctx: &mut TcContext) -> Option<()> {
     if tcp_hdr_len < 20 { return None; }
     let tls_off = hdr.tcp_off + tcp_hdr_len;
 
-    // Use per-CPU scratch buffer for SniEvent (too large for BPF stack).
     let event = unsafe { &mut *SCRATCH.get_ptr_mut(0)? };
     *event = SniEvent::zeroed();
     event.src_ip = hdr.src_ip;
@@ -149,8 +162,10 @@ fn handle_ingress(ctx: &mut TcContext) -> Option<()> {
     event.family = hdr.family;
 
     if extract_sni(ctx, tls_off, event).is_none() {
+        stat_inc(STAT_SNI_PARSE_FAIL);
         return None;
     }
+    stat_inc(STAT_SNI_PARSED);
 
     // ── Route lookup ─────────────────────────────────────────────────────
     let route_key = unsafe { &*(event.hostname.as_ptr() as *const SniRouteKey) };
@@ -179,7 +194,11 @@ fn handle_ingress(ctx: &mut TcContext) -> Option<()> {
         };
         let _ = CONNTRACK.insert(&rev_key, &fwd_entry, 0);
 
+        stat_inc(STAT_ROUTE_MATCH);
+        stat_inc(STAT_DNAT_DONE);
         do_dnat(ctx, &hdr, &backend.ip, backend.port, backend.family);
+    } else {
+        stat_inc(STAT_ROUTE_MISS);
     }
 
     SNI_EVENTS.output(ctx, event, 0);
@@ -207,6 +226,7 @@ fn handle_egress(ctx: &mut TcContext) -> Option<()> {
 
     if let Some(ct_ptr) = CONNTRACK.get_ptr(&ct_key) {
         let ct = unsafe { &*ct_ptr };
+        stat_inc(STAT_SNAT_DONE);
         do_snat(ctx, &hdr, &ct.orig_dst_ip, ct.orig_dst_port, ct.family);
     }
 

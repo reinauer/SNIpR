@@ -22,7 +22,7 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use aya::{
-    maps::{AsyncPerfEventArray, HashMap as AyaHashMap, MapData, SockHash},
+    maps::{AsyncPerfEventArray, HashMap as AyaHashMap, MapData, PerCpuArray, PerCpuValues, SockHash},
     programs::{tc, SchedClassifier, SkSkb, TcAttachType},
     util::online_cpus,
     EbpfLoader,
@@ -39,6 +39,7 @@ use futures_util::StreamExt;
 use log::{info, warn};
 use sni_router_common::{
     Backend, SniEvent, SniRouteKey, SockPeerKey, FAMILY_V4, FAMILY_V6, HOSTNAME_KEY_LEN,
+    NUM_STATS,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -78,6 +79,8 @@ enum Commands {
     /// Manage SNI routes at runtime (maps must be pinned by a running instance).
     #[command(subcommand)]
     Route(RouteCmd),
+    /// Show BPF and proxy statistics.
+    Stats,
 }
 
 #[derive(clap::Args, Debug)]
@@ -272,6 +275,56 @@ fn cmd_route_list(pin_path: &Path) -> Result<()> {
     Ok(())
 }
 
+// ─── Stats subcommand ────────────────────────────────────────────────────────
+
+const STAT_NAMES: [&str; NUM_STATS as usize] = [
+    "packets_seen",
+    "conntrack_hit",
+    "sni_parsed",
+    "sni_parse_fail",
+    "route_match",
+    "route_miss",
+    "dnat_done",
+    "snat_done",
+];
+
+fn cmd_stats(pin_path: &Path) -> Result<()> {
+    // BPF counters (per-CPU, sum across CPUs).
+    let stats_path = pin_path.join("STATS");
+    if let Ok(map_data) = MapData::from_pin(&stats_path) {
+        let stats: PerCpuArray<_, u64> =
+            PerCpuArray::try_from(aya::maps::Map::PerCpuArray(map_data))?;
+
+        println!("BPF counters:");
+        for idx in 0..NUM_STATS {
+            let values: PerCpuValues<u64> = stats.get(&idx, 0)?;
+            let total: u64 = values.iter().sum();
+            println!("  {:<20} {}", STAT_NAMES[idx as usize], total);
+        }
+    } else {
+        println!("BPF counters: (not available — is `snipr run` active?)");
+    }
+
+    // Routes
+    println!();
+    println!("Routes:");
+    match open_pinned_routes(pin_path) {
+        Ok(routes) => {
+            let mut count = 0u32;
+            for result in routes.iter() {
+                let (key, backend) = result?;
+                let ip = ip_from_bytes(&backend.ip, backend.family);
+                println!("  {} -> {}:{}", hostname_from_key(&key), ip, backend.port);
+                count += 1;
+            }
+            println!("  ({count} routes)");
+        }
+        Err(_) => println!("  (not available)"),
+    }
+
+    Ok(())
+}
+
 // ─── Userspace SNI parser ────────────────────────────────────────────────────
 
 fn parse_sni_from_bytes(data: &[u8]) -> Option<String> {
@@ -392,6 +445,8 @@ struct ProxyMaps {
 }
 
 static CONN_ID: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_CONNS: AtomicU64 = AtomicU64::new(0);
+static TOTAL_CONNS: AtomicU64 = AtomicU64::new(0);
 
 struct MapGuard<'a> {
     maps: &'a ProxyMaps,
@@ -436,6 +491,9 @@ async fn handle_connection(
     proxy_protocol: bool,
     maps: &ProxyMaps,
 ) -> Result<()> {
+    ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
+    TOTAL_CONNS.fetch_add(1, Ordering::Relaxed);
+
     let hello = timeout(HELLO_READ_TIMEOUT, read_client_hello(&mut client))
         .await
         .map_err(|_| anyhow::anyhow!("timeout reading ClientHello"))??;
@@ -517,6 +575,7 @@ async fn handle_connection(
         _ = backend.read(&mut d2) => {},
     }
 
+    ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -944,6 +1003,9 @@ async fn main() -> Result<()> {
         }
         Commands::Route(RouteCmd::List) => {
             cmd_route_list(&cli.pin_path)
+        }
+        Commands::Stats => {
+            cmd_stats(&cli.pin_path)
         }
     }
 }
