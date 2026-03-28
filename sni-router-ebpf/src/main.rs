@@ -56,7 +56,7 @@ static SNI_EVENTS: PerfEventArray<SniEvent> = PerfEventArray::new(0);
 
 /// Hostname → backend mapping, populated by userspace.
 #[map(name = "SNI_ROUTES")]
-static SNI_ROUTES: HashMap<SniRouteKey, Backend> = HashMap::with_max_entries(256, 0);
+static SNI_ROUTES: HashMap<SniRouteKey, Backend> = HashMap::pinned(256, 0);
 
 /// Connection-tracking table (TC DNAT mode).
 #[map(name = "CONNTRACK")]
