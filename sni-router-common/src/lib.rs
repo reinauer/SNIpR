@@ -100,6 +100,21 @@ pub struct ConnTrackEntry {
 }
 const _: () = assert!(core::mem::size_of::<ConnTrackEntry>() == 16);
 
+// ─── Sockmap proxy types ─────────────────────────────────────────────────────
+
+/// Key for the `PEER_LOOKUP` map — identifies a socket by its 4-tuple.
+/// All fields are in **host byte order** (the BPF program normalizes from
+/// `__sk_buff`'s mixed byte-order fields before lookup).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SockPeerKey {
+    pub local_ip: u32,
+    pub remote_ip: u32,
+    pub local_port: u32,
+    pub remote_port: u32,
+}
+const _: () = assert!(core::mem::size_of::<SockPeerKey>() == 16);
+
 // ─── aya::Pod impls (userspace only) ─────────────────────────────────────────
 
 #[cfg(feature = "user")]
@@ -108,4 +123,5 @@ mod pod_impls {
     unsafe impl aya::Pod for SniEvent {}
     unsafe impl aya::Pod for SniRouteKey {}
     unsafe impl aya::Pod for Backend {}
+    unsafe impl aya::Pod for SockPeerKey {}
 }

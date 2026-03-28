@@ -22,9 +22,9 @@
 
 use aya_ebpf::{
     bindings::TC_ACT_OK,
-    macros::{classifier, map},
-    maps::{HashMap, LruHashMap, PerfEventArray},
-    programs::TcContext,
+    macros::{classifier, map, stream_parser, stream_verdict},
+    maps::{HashMap, LruHashMap, PerfEventArray, SockHash},
+    programs::{SkBuffContext, TcContext},
 };
 use sni_router_common::*;
 
@@ -58,13 +58,21 @@ static SNI_EVENTS: PerfEventArray<SniEvent> = PerfEventArray::new(0);
 #[map(name = "SNI_ROUTES")]
 static SNI_ROUTES: HashMap<SniRouteKey, Backend> = HashMap::with_max_entries(256, 0);
 
-/// Connection-tracking table.  Keyed by TCP 4-tuple.  Contains both forward
-/// entries (client→host, used by ingress DNAT) and reverse entries
-/// (backend→client, used by egress SNAT).  LRU eviction keeps stale
-/// connections from filling the map.
+/// Connection-tracking table (TC DNAT mode).
 #[map(name = "CONNTRACK")]
 static CONNTRACK: LruHashMap<ConnTrackKey, ConnTrackEntry> =
     LruHashMap::with_max_entries(65536, 0);
+
+/// Sockmap storing paired sockets (proxy mode).  Key = connection_id * 2
+/// (client) or connection_id * 2 + 1 (backend).  Userspace inserts both
+/// sockets; sk_skb programs redirect data between them.
+#[map(name = "SOCK_PAIR")]
+static SOCK_PAIR: SockHash<u32> = SockHash::with_max_entries(65536, 0);
+
+/// Maps a socket's 4-tuple → the peer socket's SOCK_PAIR key.
+/// All fields in host byte order (BPF normalizes before lookup).
+#[map(name = "PEER_LOOKUP")]
+static PEER_LOOKUP: HashMap<SockPeerKey, u32> = HashMap::with_max_entries(65536, 0);
 
 // ─── Ingress entry point ─────────────────────────────────────────────────────
 
@@ -424,6 +432,40 @@ fn parse_sni_payload(ctx: &TcContext, mut off: usize, event: &mut SniEvent) -> O
         event.hostname[i] = b;
     }
 
+    Some(())
+}
+
+// ─── Sockmap proxy programs ───────────────────────────────────────────────────
+
+/// Stream parser: accept all available data as a single message.
+/// Required by the kernel before stream_verdict can fire.
+#[stream_parser]
+fn snipr_stream_parser(ctx: SkBuffContext) -> u32 {
+    ctx.len()
+}
+
+/// Stream verdict: redirect received data to the paired socket.
+/// If the peer lookup fails, returns SK_PASS (1) so data falls through
+/// to the userspace socket (graceful degradation).
+#[stream_verdict]
+fn snipr_stream_verdict(ctx: SkBuffContext) -> u32 {
+    let _ = try_redirect(&ctx);
+    1 // SK_PASS — redirect if helper succeeded, else deliver to userspace
+}
+
+#[inline(always)]
+fn try_redirect(ctx: &SkBuffContext) -> Option<()> {
+    let key = SockPeerKey {
+        local_ip: u32::from_be(ctx.skb.local_ipv4()),
+        remote_ip: u32::from_be(ctx.skb.remote_ipv4()),
+        local_port: ctx.skb.local_port(),
+        remote_port: u32::from_be(ctx.skb.remote_port()),
+    };
+
+    let peer_key_ptr = PEER_LOOKUP.get_ptr(&key)?;
+    let mut peer_key = unsafe { *peer_key_ptr };
+
+    SOCK_PAIR.redirect_skb(ctx, &mut peer_key, 0);
     Some(())
 }
 

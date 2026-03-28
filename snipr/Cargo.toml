@@ -16,4 +16,4 @@ bytes             = "1"
 clap              = { version = "4", features = ["derive"] }
 log               = "0.4"
 env_logger        = "0.11"
-tokio             = { version = "1", features = ["macros", "rt", "rt-multi-thread", "net", "signal"] }
+tokio             = { version = "1", features = ["macros", "rt", "rt-multi-thread", "net", "signal", "io-util", "sync"] }

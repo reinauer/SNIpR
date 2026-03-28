@@ -1,16 +1,27 @@
-//! snipr — Phase 2 userspace loader, SNI event monitor, and route manager.
+//! snipr — eBPF-based SNI router with sockmap-accelerated proxy.
 //!
 //! Usage:
 //!   sudo ./snipr --iface eth0 \
 //!       --route example.com=172.17.0.2:443 \
-//!       --route other.org=172.17.0.3:8443
+//!       --route other.org=172.17.0.3:8443 \
+//!       --proxy
 
-use std::{mem, net::Ipv4Addr, path::PathBuf};
+use std::{
+    collections::HashMap as StdHashMap,
+    mem,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    os::fd::AsFd,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
+};
 
 use anyhow::{bail, Context, Result};
 use aya::{
-    maps::{AsyncPerfEventArray, HashMap as AyaHashMap},
-    programs::{tc, SchedClassifier, TcAttachType},
+    maps::{AsyncPerfEventArray, HashMap as AyaHashMap, SockHash},
+    programs::{tc, SchedClassifier, SkSkb, TcAttachType},
     util::online_cpus,
     Ebpf,
 };
@@ -18,8 +29,13 @@ use aya_log::EbpfLogger;
 use bytes::BytesMut;
 use clap::Parser;
 use log::{info, warn};
-use sni_router_common::{Backend, SniEvent, SniRouteKey, HOSTNAME_KEY_LEN};
-use tokio::signal;
+use sni_router_common::{Backend, SniEvent, SniRouteKey, SockPeerKey, HOSTNAME_KEY_LEN};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    signal,
+    sync::Mutex,
+};
 
 // ─── CLI ─────────────────────────────────────────────────────────────────────
 
@@ -43,6 +59,17 @@ struct Args {
     #[arg(short = 'r', long = "route", value_name = "HOST=IP:PORT")]
     routes: Vec<String>,
 
+    /// Enable sockmap-accelerated proxy mode.  Listens on --listen-port,
+    /// terminates the TCP handshake, reads the ClientHello to extract SNI,
+    /// connects to the backend, then hands both sockets to BPF for
+    /// kernel-only data transfer via sockmap.
+    #[arg(long)]
+    proxy: bool,
+
+    /// Listen address for proxy mode.
+    #[arg(long, default_value = "0.0.0.0:443")]
+    listen: SocketAddr,
+
     /// Only show SNI matching this hostname (substring match).
     #[arg(short, long)]
     filter: Option<String>,
@@ -50,7 +77,7 @@ struct Args {
 
 // ─── Route parsing ───────────────────────────────────────────────────────────
 
-fn parse_route(s: &str) -> Result<(SniRouteKey, Backend)> {
+fn parse_route(s: &str) -> Result<(String, Ipv4Addr, u16)> {
     let (hostname, addr) = s
         .split_once('=')
         .with_context(|| format!("invalid route format: {s:?} (expected HOST=IP:PORT)"))?;
@@ -66,21 +93,193 @@ fn parse_route(s: &str) -> Result<(SniRouteKey, Backend)> {
         bail!("hostname too long or empty: {hostname:?}");
     }
 
+    Ok((hostname.to_ascii_lowercase(), ip, port))
+}
+
+fn make_route_key(hostname: &str) -> SniRouteKey {
     let mut key = SniRouteKey {
         hostname: [0u8; HOSTNAME_KEY_LEN],
     };
-    // Lowercase the hostname (SNI is case-insensitive; BPF also lowercases).
     for (i, b) in hostname.bytes().enumerate() {
         key.hostname[i] = b.to_ascii_lowercase();
     }
+    key
+}
 
-    let backend = Backend {
-        ip: u32::from_be_bytes(ip.octets()),
-        port,
-        _pad: 0,
+// ─── Userspace SNI parser ────────────────────────────────────────────────────
+
+/// Parse the SNI hostname from a TLS ClientHello byte buffer.
+fn parse_sni_from_bytes(data: &[u8]) -> Option<String> {
+    if data.len() < 43 || data[0] != 0x16 {
+        return None;
+    }
+    let mut off = 5; // skip TLS record header
+
+    if *data.get(off)? != 0x01 {
+        return None; // not ClientHello
+    }
+    off += 4; // handshake type + length
+
+    off += 34; // client version + random
+
+    // Session ID
+    let sid_len = *data.get(off)? as usize;
+    off += 1 + sid_len;
+
+    // Cipher suites
+    let cs_len = u16::from_be_bytes([*data.get(off)?, *data.get(off + 1)?]) as usize;
+    off += 2 + cs_len;
+
+    // Compression methods
+    let cm_len = *data.get(off)? as usize;
+    off += 1 + cm_len;
+
+    // Extensions total length
+    let _ext_total = u16::from_be_bytes([*data.get(off)?, *data.get(off + 1)?]) as usize;
+    off += 2;
+
+    // Walk extensions
+    while off + 4 <= data.len() {
+        let ext_type = u16::from_be_bytes([data[off], data[off + 1]]);
+        let ext_len = u16::from_be_bytes([data[off + 2], data[off + 3]]) as usize;
+        off += 4;
+
+        if ext_type == 0x0000 {
+            // SNI: list_len(2) + name_type(1) + name_len(2) + name
+            let sni_off = off + 3; // skip list_len + name_type
+            let name_len =
+                u16::from_be_bytes([*data.get(sni_off)?, *data.get(sni_off + 1)?]) as usize;
+            let name_start = sni_off + 2;
+            let name = data.get(name_start..name_start + name_len)?;
+            return String::from_utf8(name.to_vec())
+                .ok()
+                .map(|s| s.to_lowercase());
+        }
+
+        off += ext_len;
+    }
+
+    None
+}
+
+// ─── Sockmap peer key helper ─────────────────────────────────────────────────
+
+fn sock_peer_key(local: SocketAddr, remote: SocketAddr) -> SockPeerKey {
+    let (lip, lport) = match local {
+        SocketAddr::V4(a) => (u32::from(*a.ip()), a.port()),
+        _ => (0, 0),
     };
+    let (rip, rport) = match remote {
+        SocketAddr::V4(a) => (u32::from(*a.ip()), a.port()),
+        _ => (0, 0),
+    };
+    SockPeerKey {
+        local_ip: lip,
+        remote_ip: rip,
+        local_port: lport as u32,
+        remote_port: rport as u32,
+    }
+}
 
-    Ok((key, backend))
+// ─── Shared proxy state ──────────────────────────────────────────────────────
+
+struct ProxyMaps {
+    sock_pair: Mutex<SockHash<aya::maps::MapData, u32>>,
+    peer_lookup: Mutex<AyaHashMap<aya::maps::MapData, SockPeerKey, u32>>,
+}
+
+static CONN_ID: AtomicU32 = AtomicU32::new(0);
+
+// ─── Connection handler ──────────────────────────────────────────────────────
+
+async fn handle_connection(
+    mut client: TcpStream,
+    client_addr: SocketAddr,
+    routes: &StdHashMap<String, (Ipv4Addr, u16)>,
+    maps: &ProxyMaps,
+) -> Result<()> {
+    // 1. Read ClientHello (first TCP segment — up to 16 KB).
+    let mut buf = vec![0u8; 16384];
+    let n = client.read(&mut buf).await?;
+    if n == 0 {
+        bail!("client closed before sending data");
+    }
+    let hello = &buf[..n];
+
+    // 2. Parse SNI.
+    let sni = parse_sni_from_bytes(hello).context("no SNI in ClientHello")?;
+
+    // 3. Look up route.
+    let &(backend_ip, backend_port) = routes
+        .get(&sni)
+        .with_context(|| format!("no route for {sni}"))?;
+
+    // 4. Connect to backend.
+    let backend_addr = SocketAddrV4::new(backend_ip, backend_port);
+    let mut backend = TcpStream::connect(backend_addr).await
+        .with_context(|| format!("connect to backend {backend_addr}"))?;
+
+    // 5. Insert both sockets into sockmap BEFORE writing ClientHello.
+    //    This ensures the backend's response is redirected by BPF.
+    let client_local = client.local_addr()?;
+    let backend_local = backend.local_addr()?;
+    let backend_remote = backend.peer_addr()?;
+
+    let conn_id = CONN_ID.fetch_add(1, Ordering::Relaxed);
+    let client_key = conn_id * 2;
+    let backend_key = conn_id * 2 + 1;
+
+    {
+        let mut sp = maps.sock_pair.lock().await;
+        sp.insert(client_key, client.as_fd(), 0)
+            .context("insert client into SOCK_PAIR")?;
+        sp.insert(backend_key, backend.as_fd(), 0)
+            .context("insert backend into SOCK_PAIR")?;
+    }
+    {
+        let mut pl = maps.peer_lookup.lock().await;
+        // Client socket identity → backend key
+        pl.insert(sock_peer_key(client_local, client_addr), backend_key, 0)
+            .context("insert client peer lookup")?;
+        // Backend socket identity → client key
+        pl.insert(sock_peer_key(backend_local, backend_remote), client_key, 0)
+            .context("insert backend peer lookup")?;
+    }
+
+    // 6. Forward the ClientHello to the backend (normal write — not intercepted
+    //    by sk_skb since sk_skb only handles received data, not sendmsg).
+    backend.write_all(hello).await?;
+
+    println!(
+        "  {:<45}  {:<40}  → {}:{}",
+        format!("{} → {}", client_addr, client_local),
+        sni,
+        backend_ip,
+        backend_port,
+    );
+
+    // 7. Park until one side closes.  All data flows through BPF.
+    //    FIN/RST are TCP control messages that bypass sk_skb and wake us.
+    let mut d1 = [0u8; 1];
+    let mut d2 = [0u8; 1];
+    tokio::select! {
+        _ = client.read(&mut d1) => {},
+        _ = backend.read(&mut d2) => {},
+    }
+
+    // 8. Cleanup maps.
+    {
+        let mut sp = maps.sock_pair.lock().await;
+        let _ = sp.remove(&client_key);
+        let _ = sp.remove(&backend_key);
+    }
+    {
+        let mut pl = maps.peer_lookup.lock().await;
+        let _ = pl.remove(&sock_peer_key(client_local, client_addr));
+        let _ = pl.remove(&sock_peer_key(backend_local, backend_remote));
+    }
+
+    Ok(())
 }
 
 // ─── Main ────────────────────────────────────────────────────────────────────
@@ -100,7 +299,9 @@ async fn main() -> Result<()> {
         warn!("Failed to initialise BPF logger (non-fatal): {e}");
     }
 
-    // ── Populate SNI_ROUTES map ──────────────────────────────────────────
+    // ── Parse routes ─────────────────────────────────────────────────────
+    let mut route_table: StdHashMap<String, (Ipv4Addr, u16)> = StdHashMap::new();
+
     if !args.routes.is_empty() {
         let mut sni_routes: AyaHashMap<_, SniRouteKey, Backend> = AyaHashMap::try_from(
             bpf.map_mut("SNI_ROUTES")
@@ -108,44 +309,84 @@ async fn main() -> Result<()> {
         )?;
 
         for route_str in &args.routes {
-            let (key, backend) = parse_route(route_str)?;
-            let hostname = std::str::from_utf8(
-                &key.hostname[..key.hostname.iter().position(|&b| b == 0).unwrap_or(HOSTNAME_KEY_LEN)],
-            )
-            .unwrap_or("?");
-            let ip = Ipv4Addr::from(backend.ip);
-            info!("Route: {} → {}:{}", hostname, ip, backend.port);
+            let (hostname, ip, port) = parse_route(route_str)?;
+            info!("Route: {} → {}:{}", hostname, ip, port);
+            let key = make_route_key(&hostname);
+            let backend = Backend {
+                ip: u32::from(ip),
+                port,
+                _pad: 0,
+            };
             sni_routes.insert(key, backend, 0)?;
+            route_table.insert(hostname, (ip, port));
         }
     }
 
-    // ── Attach TC classifiers ────────────────────────────────────────────
+    // ── Attach TC classifiers (monitoring) ────────────────────────────────
     let _ = tc::qdisc_add_clsact(&args.iface);
 
-    // Ingress
     let ingress: &mut SchedClassifier = bpf
         .program_mut("sni_tc")
         .context("BPF program 'sni_tc' not found")?
         .try_into()?;
-    ingress.load().context("Failed to verify/load ingress BPF program")?;
+    ingress
+        .load()
+        .context("Failed to verify/load ingress BPF program")?;
     let _ingress_link = ingress
         .attach(&args.iface, TcAttachType::Ingress)
         .with_context(|| format!("Failed to attach ingress to {}", args.iface))?;
 
-    // Egress
     let egress: &mut SchedClassifier = bpf
         .program_mut("sni_egress_tc")
         .context("BPF program 'sni_egress_tc' not found")?
         .try_into()?;
-    egress.load().context("Failed to verify/load egress BPF program")?;
+    egress
+        .load()
+        .context("Failed to verify/load egress BPF program")?;
     let _egress_link = egress
         .attach(&args.iface, TcAttachType::Egress)
         .with_context(|| format!("Failed to attach egress to {}", args.iface))?;
 
-    info!(
-        "Attached sni_tc (ingress) + sni_egress_tc (egress) to {}",
-        args.iface
-    );
+    info!("Attached TC classifiers to {}", args.iface);
+
+    // ── Proxy mode: attach sockmap programs + start listener ─────────────
+    let proxy_maps = if args.proxy {
+        // Take ownership of sockmap-related maps.
+        let sock_pair_map = bpf
+            .take_map("SOCK_PAIR")
+            .context("Map 'SOCK_PAIR' not found")?;
+        let sock_pair: SockHash<_, u32> = SockHash::try_from(sock_pair_map)?;
+        let map_fd = sock_pair.fd().try_clone()?;
+
+        let peer_map = bpf
+            .take_map("PEER_LOOKUP")
+            .context("Map 'PEER_LOOKUP' not found")?;
+        let peer_lookup: AyaHashMap<_, SockPeerKey, u32> = AyaHashMap::try_from(peer_map)?;
+
+        // Attach stream_parser + stream_verdict to the SockHash.
+        let parser: &mut SkSkb = bpf
+            .program_mut("snipr_stream_parser")
+            .context("BPF program 'snipr_stream_parser' not found")?
+            .try_into()?;
+        parser.load().context("Failed to load stream_parser")?;
+        let _parser_link = parser.attach(&map_fd)?;
+
+        let verdict: &mut SkSkb = bpf
+            .program_mut("snipr_stream_verdict")
+            .context("BPF program 'snipr_stream_verdict' not found")?
+            .try_into()?;
+        verdict.load().context("Failed to load stream_verdict")?;
+        let _verdict_link = verdict.attach(&map_fd)?;
+
+        info!("Attached sockmap programs (stream_parser + stream_verdict)");
+
+        Some(Arc::new(ProxyMaps {
+            sock_pair: Mutex::new(sock_pair),
+            peer_lookup: Mutex::new(peer_lookup),
+        }))
+    } else {
+        None
+    };
 
     // ── Open perf event array ────────────────────────────────────────────
     let perf_map = bpf
@@ -157,7 +398,10 @@ async fn main() -> Result<()> {
 
     // Print header
     println!();
-    println!("  {:<45}  {:<40}  {}", "CONNECTION", "SNI", "BACKEND");
+    println!(
+        "  {:<45}  {:<40}  {}",
+        "CONNECTION", "SNI", "BACKEND"
+    );
     println!("  {}", "─".repeat(95));
 
     // ── Spawn per-CPU perf readers ───────────────────────────────────────
@@ -225,6 +469,35 @@ async fn main() -> Result<()> {
                     let conn = format!("{}:{} → {}:{}", src, event.src_port, dst, 443);
                     println!("  {:<45}  {:<40}  {}", conn, sni, backend_str);
                 }
+            }
+        });
+    }
+
+    // ── Proxy listener ───────────────────────────────────────────────────
+    if let Some(maps) = proxy_maps {
+        let route_table = Arc::new(route_table);
+        let listener = TcpListener::bind(args.listen).await
+            .with_context(|| format!("bind proxy listener on {}", args.listen))?;
+        info!("Proxy listening on {}", args.listen);
+
+        tokio::spawn(async move {
+            loop {
+                let (stream, addr) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!("accept error: {e}");
+                        continue;
+                    }
+                };
+
+                let routes = route_table.clone();
+                let maps = maps.clone();
+
+                tokio::spawn(async move {
+                    if let Err(e) = handle_connection(stream, addr, &routes, &maps).await {
+                        warn!("{addr}: {e}");
+                    }
+                });
             }
         });
     }
