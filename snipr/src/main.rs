@@ -8,6 +8,7 @@
 //!   snipr route list
 
 use std::{
+    collections::HashMap as StdHashMap,
     mem,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     os::fd::AsFd,
@@ -27,8 +28,14 @@ use aya::{
     EbpfLoader,
 };
 use aya_log::EbpfLogger;
+use bollard::{
+    container::{InspectContainerOptions, ListContainersOptions},
+    system::EventsOptions,
+    Docker,
+};
 use bytes::BytesMut;
 use clap::{Parser, Subcommand};
+use futures_util::StreamExt;
 use log::{info, warn};
 use sni_router_common::{Backend, SniEvent, SniRouteKey, SockPeerKey, HOSTNAME_KEY_LEN};
 use tokio::{
@@ -92,6 +99,17 @@ struct RunArgs {
     /// Listen address for proxy mode.
     #[arg(long, default_value = "0.0.0.0:443")]
     listen: SocketAddr,
+
+    /// Send PROXY protocol v1 header to backends so they see the real
+    /// client IP.  Backends must be configured to accept PROXY protocol.
+    #[arg(long)]
+    proxy_protocol: bool,
+
+    /// Watch Docker for containers with a `snipr.hostname` label and
+    /// automatically add/remove routes.  Optional `snipr.port` label
+    /// overrides the default backend port (443).
+    #[arg(long)]
+    docker: bool,
 
     /// Default backend for unmatched routes or missing SNI (IP:PORT).
     #[arg(long, value_name = "IP:PORT")]
@@ -369,6 +387,7 @@ async fn handle_connection(
     client_addr: SocketAddr,
     routes: &AyaHashMap<MapData, SniRouteKey, Backend>,
     default_route: Option<(Ipv4Addr, u16)>,
+    proxy_protocol: bool,
     maps: &ProxyMaps,
 ) -> Result<()> {
     let hello = timeout(HELLO_READ_TIMEOUT, read_client_hello(&mut client))
@@ -419,6 +438,18 @@ async fn handle_connection(
     }
 
     let _guard = MapGuard::new(maps, client_key, backend_key, client_peer, backend_peer);
+
+    // Send PROXY protocol v1 header so the backend sees the real client IP.
+    if proxy_protocol {
+        let header = format!(
+            "PROXY TCP4 {} {} {} {}\r\n",
+            client_addr.ip(),
+            client_local.ip(),
+            client_addr.port(),
+            client_local.port(),
+        );
+        backend.write_all(header.as_bytes()).await?;
+    }
 
     backend.write_all(&hello).await?;
 
@@ -607,7 +638,18 @@ async fn cmd_run(args: RunArgs, pin_path: &Path) -> Result<()> {
         });
     }
 
+    // ── Docker integration ──────────────────────────────────────────────
+    if args.docker {
+        let pin = pin_path.to_path_buf();
+        tokio::spawn(async move {
+            if let Err(e) = docker_watcher(&pin).await {
+                warn!("Docker watcher exited: {e}");
+            }
+        });
+    }
+
     // ── Proxy listener ───────────────────────────────────────────────────
+    let proxy_protocol = args.proxy_protocol;
     if let (Some(maps), Some(routes_map)) = (proxy_maps, routes_for_proxy) {
         let semaphore = Arc::new(Semaphore::new(args.max_connections));
         let listener = TcpListener::bind(args.listen).await
@@ -627,7 +669,9 @@ async fn cmd_run(args: RunArgs, pin_path: &Path) -> Result<()> {
                 let routes = routes_map.clone();
                 let maps = maps.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_connection(stream, addr, &routes, default_route, &maps).await {
+                    if let Err(e) = handle_connection(
+                        stream, addr, &routes, default_route, proxy_protocol, &maps,
+                    ).await {
                         warn!("{addr}: {e}");
                     }
                     drop(permit);
@@ -639,6 +683,175 @@ async fn cmd_run(args: RunArgs, pin_path: &Path) -> Result<()> {
     signal::ctrl_c().await?;
     println!("\nShutting down.");
     Ok(())
+}
+
+// ─── Docker integration ──────────────────────────────────────────────────────
+
+/// Watch Docker for containers with `snipr.hostname` labels and automatically
+/// add/remove routes.  Optional `snipr.port` label overrides backend port
+/// (default 443).
+async fn docker_watcher(pin_path: &Path) -> Result<()> {
+    let docker = Docker::connect_with_local_defaults()
+        .context("connect to Docker daemon")?;
+
+    // Initial scan of running containers.
+    let containers = docker
+        .list_containers(Some(ListContainersOptions::<String> {
+            all: false,
+            ..Default::default()
+        }))
+        .await
+        .context("list Docker containers")?;
+
+    for c in &containers {
+        if let Some(id) = c.id.as_deref() {
+            sync_container_route(&docker, pin_path, id, true).await;
+        }
+    }
+
+    // Watch for start/die events.
+    let mut filters = StdHashMap::new();
+    filters.insert("type".to_string(), vec!["container".to_string()]);
+    filters.insert(
+        "event".to_string(),
+        vec!["start".to_string(), "die".to_string()],
+    );
+
+    let mut events = docker.events(Some(EventsOptions {
+        filters,
+        ..Default::default()
+    }));
+
+    while let Some(event) = events.next().await {
+        let event = match event {
+            Ok(e) => e,
+            Err(e) => {
+                warn!("Docker event error: {e}");
+                continue;
+            }
+        };
+
+        let action = event.action.as_deref().unwrap_or("");
+        let id = match event.actor.as_ref().and_then(|a| a.id.as_deref()) {
+            Some(id) => id,
+            None => continue,
+        };
+
+        match action {
+            "start" => sync_container_route(&docker, pin_path, id, true).await,
+            "die" => {
+                // On die, read hostname from event attributes (container is gone).
+                if let Some(hostname) = event
+                    .actor
+                    .as_ref()
+                    .and_then(|a| a.attributes.as_ref())
+                    .and_then(|attrs| attrs.get("snipr.hostname"))
+                {
+                    for host in hostname.split(',') {
+                        let host = host.trim().to_ascii_lowercase();
+                        if host.is_empty() {
+                            continue;
+                        }
+                        if let Ok(mut routes) = open_pinned_routes(pin_path) {
+                            let key = make_route_key(&host);
+                            let _ = routes.remove(&key);
+                            println!("  [docker] removed route: {host}");
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+/// Inspect a container and add/remove its route based on `snipr.hostname` label.
+async fn sync_container_route(docker: &Docker, pin_path: &Path, id: &str, add: bool) {
+    let info = match docker
+        .inspect_container(id, None::<InspectContainerOptions>)
+        .await
+    {
+        Ok(info) => info,
+        Err(e) => {
+            warn!("inspect container {}: {e}", &id[..12.min(id.len())]);
+            return;
+        }
+    };
+
+    let labels = match info.config.as_ref().and_then(|c| c.labels.as_ref()) {
+        Some(l) => l,
+        None => return,
+    };
+
+    let hostname_label = match labels.get("snipr.hostname") {
+        Some(h) => h.clone(),
+        None => return,
+    };
+
+    let port: u16 = labels
+        .get("snipr.port")
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(443);
+
+    // Find the container's first IPv4 address.
+    let ip_str = info
+        .network_settings
+        .as_ref()
+        .and_then(|ns| ns.networks.as_ref())
+        .and_then(|nets| {
+            nets.values()
+                .find_map(|n| n.ip_address.as_ref().filter(|ip| !ip.is_empty()))
+        });
+
+    let ip_str = match ip_str {
+        Some(ip) => ip.clone(),
+        None => {
+            warn!(
+                "container {} has snipr.hostname but no IP",
+                &id[..12.min(id.len())]
+            );
+            return;
+        }
+    };
+
+    let ip: Ipv4Addr = match ip_str.parse() {
+        Ok(ip) => ip,
+        Err(_) => {
+            warn!("container {} has non-IPv4 address: {ip_str}", &id[..12.min(id.len())]);
+            return;
+        }
+    };
+
+    let mut routes = match open_pinned_routes(pin_path) {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("open pinned routes: {e}");
+            return;
+        }
+    };
+
+    for host in hostname_label.split(',') {
+        let host = host.trim().to_ascii_lowercase();
+        if host.is_empty() {
+            continue;
+        }
+        let key = make_route_key(&host);
+        if add {
+            let backend = Backend {
+                ip: u32::from(ip),
+                port,
+                _pad: 0,
+            };
+            if routes.insert(key, backend, 0).is_ok() {
+                println!("  [docker] route: {host} -> {ip}:{port}");
+            }
+        } else {
+            let _ = routes.remove(&key);
+            println!("  [docker] removed route: {host}");
+        }
+    }
 }
 
 // ─── Main ────────────────────────────────────────────────────────────────────
