@@ -10,7 +10,7 @@
 use std::{
     collections::HashMap as StdHashMap,
     mem,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::fd::AsFd,
     path::{Path, PathBuf},
     sync::{
@@ -37,7 +37,9 @@ use bytes::BytesMut;
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use log::{info, warn};
-use sni_router_common::{Backend, SniEvent, SniRouteKey, SockPeerKey, HOSTNAME_KEY_LEN};
+use sni_router_common::{
+    Backend, SniEvent, SniRouteKey, SockPeerKey, FAMILY_V4, FAMILY_V6, HOSTNAME_KEY_LEN,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -165,9 +167,30 @@ enum RouteCmd {
     List,
 }
 
+// ─── IP helpers ──────────────────────────────────────────────────────────
+
+fn ip_to_bytes(ip: IpAddr) -> ([u8; 16], u8) {
+    match ip {
+        IpAddr::V4(v4) => {
+            let mut b = [0u8; 16];
+            b[..4].copy_from_slice(&v4.octets());
+            (b, FAMILY_V4)
+        }
+        IpAddr::V6(v6) => (v6.octets(), FAMILY_V6),
+    }
+}
+
+fn ip_from_bytes(bytes: &[u8; 16], family: u8) -> IpAddr {
+    if family == FAMILY_V4 {
+        IpAddr::V4(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]))
+    } else {
+        IpAddr::V6(Ipv6Addr::from(*bytes))
+    }
+}
+
 // ─── Route helpers ───────────────────────────────────────────────────────────
 
-fn parse_route_flag(s: &str) -> Result<(String, Ipv4Addr, u16)> {
+fn parse_route_flag(s: &str) -> Result<(String, IpAddr, u16)> {
     let (hostname, addr) = s
         .split_once('=')
         .with_context(|| format!("invalid route: {s:?} (expected HOST=IP:PORT)"))?;
@@ -178,11 +201,12 @@ fn parse_route_flag(s: &str) -> Result<(String, Ipv4Addr, u16)> {
     Ok((hostname.to_ascii_lowercase(), ip, port))
 }
 
-fn parse_backend_addr(s: &str) -> Result<(Ipv4Addr, u16)> {
-    let (ip_str, port_str) = s
-        .rsplit_once(':')
-        .with_context(|| format!("invalid address: {s:?} (expected IP:PORT)"))?;
-    Ok((ip_str.parse()?, port_str.parse()?))
+/// Parse "IP:PORT" (IPv4) or "[IPv6]:PORT".
+fn parse_backend_addr(s: &str) -> Result<(IpAddr, u16)> {
+    let addr: SocketAddr = s
+        .parse()
+        .with_context(|| format!("invalid address: {s:?} (expected IP:PORT or [IPv6]:PORT)"))?;
+    Ok((addr.ip(), addr.port()))
 }
 
 fn make_route_key(hostname: &str) -> SniRouteKey {
@@ -218,11 +242,8 @@ fn cmd_route_add(pin_path: &Path, hostname: &str, backend_str: &str) -> Result<(
     let (ip, port) = parse_backend_addr(backend_str)?;
     let mut routes = open_pinned_routes(pin_path)?;
     let key = make_route_key(&hostname.to_ascii_lowercase());
-    let backend = Backend {
-        ip: u32::from(ip),
-        port,
-        _pad: 0,
-    };
+    let (ip_bytes, family) = ip_to_bytes(ip);
+    let backend = Backend { ip: ip_bytes, port, family, _pad: 0 };
     routes.insert(key, backend, 0)?;
     println!("added: {} -> {}:{}", hostname.to_ascii_lowercase(), ip, port);
     Ok(())
@@ -241,7 +262,7 @@ fn cmd_route_list(pin_path: &Path) -> Result<()> {
     let mut count = 0;
     for result in routes.iter() {
         let (key, backend) = result?;
-        let ip = Ipv4Addr::from(backend.ip);
+        let ip = ip_from_bytes(&backend.ip, backend.family);
         println!("  {} -> {}:{}", hostname_from_key(&key), ip, backend.port);
         count += 1;
     }
@@ -347,20 +368,22 @@ async fn read_client_hello(client: &mut TcpStream) -> Result<Vec<u8>> {
 // ─── Sockmap helpers ─────────────────────────────────────────────────────────
 
 fn sock_peer_key(local: SocketAddr, remote: SocketAddr) -> SockPeerKey {
-    let (lip, lport) = match local {
-        SocketAddr::V4(a) => (u32::from(*a.ip()), a.port()),
-        _ => (0, 0),
+    let mut key = SockPeerKey {
+        local_ip: [0u8; 16],
+        remote_ip: [0u8; 16],
+        local_port: local.port() as u32,
+        remote_port: remote.port() as u32,
+        family: if local.is_ipv4() { 2 } else { 10 },
     };
-    let (rip, rport) = match remote {
-        SocketAddr::V4(a) => (u32::from(*a.ip()), a.port()),
-        _ => (0, 0),
-    };
-    SockPeerKey {
-        local_ip: lip,
-        remote_ip: rip,
-        local_port: lport as u32,
-        remote_port: rport as u32,
+    match local.ip() {
+        IpAddr::V4(v4) => key.local_ip[..4].copy_from_slice(&v4.octets()),
+        IpAddr::V6(v6) => key.local_ip = v6.octets(),
     }
+    match remote.ip() {
+        IpAddr::V4(v4) => key.remote_ip[..4].copy_from_slice(&v4.octets()),
+        IpAddr::V6(v6) => key.remote_ip = v6.octets(),
+    }
+    key
 }
 
 struct ProxyMaps {
@@ -409,7 +432,7 @@ async fn handle_connection(
     mut client: TcpStream,
     client_addr: SocketAddr,
     routes: &AyaHashMap<MapData, SniRouteKey, Backend>,
-    default_route: Option<(Ipv4Addr, u16)>,
+    default_route: Option<(IpAddr, u16)>,
     proxy_protocol: bool,
     maps: &ProxyMaps,
 ) -> Result<()> {
@@ -423,7 +446,7 @@ async fn handle_connection(
     let (backend_ip, backend_port) = if let Some(ref sni) = sni {
         let key = make_route_key(sni);
         match routes.get(&key, 0) {
-            Ok(b) => (Ipv4Addr::from(b.ip), b.port),
+            Ok(b) => (ip_from_bytes(&b.ip, b.family), b.port),
             Err(_) => default_route
                 .with_context(|| format!("no route for {sni}"))?,
         }
@@ -431,7 +454,7 @@ async fn handle_connection(
         default_route.context("no SNI in ClientHello and no default route")?
     };
 
-    let backend_addr = SocketAddrV4::new(backend_ip, backend_port);
+    let backend_addr = SocketAddr::new(backend_ip, backend_port);
     let mut backend = timeout(BACKEND_CONNECT_TIMEOUT, TcpStream::connect(backend_addr))
         .await
         .map_err(|_| anyhow::anyhow!("timeout connecting to {backend_addr}"))?
@@ -464,8 +487,10 @@ async fn handle_connection(
 
     // Send PROXY protocol v1 header so the backend sees the real client IP.
     if proxy_protocol {
+        let proto = if client_addr.is_ipv4() { "TCP4" } else { "TCP6" };
         let header = format!(
-            "PROXY TCP4 {} {} {} {}\r\n",
+            "PROXY {} {} {} {} {}\r\n",
+            proto,
             client_addr.ip(),
             client_local.ip(),
             client_addr.port(),
@@ -546,7 +571,8 @@ async fn cmd_run(args: RunArgs, pin_path: &Path) -> Result<()> {
             let host = hostname.to_ascii_lowercase();
             info!("Route (config): {host} -> {ip}:{port}");
             let key = make_route_key(&host);
-            let backend = Backend { ip: u32::from(ip), port, _pad: 0 };
+            let (ip_bytes, family) = ip_to_bytes(ip);
+            let backend = Backend { ip: ip_bytes, port, family, _pad: 0 };
             sni_routes.insert(key, backend, 0)?;
         }
 
@@ -555,7 +581,8 @@ async fn cmd_run(args: RunArgs, pin_path: &Path) -> Result<()> {
             let (hostname, ip, port) = parse_route_flag(route_str)?;
             info!("Route (cli): {hostname} -> {ip}:{port}");
             let key = make_route_key(&hostname);
-            let backend = Backend { ip: u32::from(ip), port, _pad: 0 };
+            let (ip_bytes, family) = ip_to_bytes(ip);
+            let backend = Backend { ip: ip_bytes, port, family, _pad: 0 };
             sni_routes.insert(key, backend, 0)?;
         }
     }
@@ -668,16 +695,14 @@ async fn cmd_run(args: RunArgs, pin_path: &Path) -> Result<()> {
                     if let Some(ref f) = filter {
                         if !sni.contains(f.as_str()) { continue; }
                     }
-                    let backend_str = if event.backend_ip != 0 {
-                        format!("-> {}:{}", Ipv4Addr::from(event.backend_ip), event.backend_port)
+                    let backend_str = if event.backend_ip != [0u8; 16] {
+                        format!("-> {}:{}", ip_from_bytes(&event.backend_ip, event.family), event.backend_port)
                     } else {
                         "(no route)".to_string()
                     };
-                    let conn = format!(
-                        "{}:{} -> {}:{}",
-                        Ipv4Addr::from(event.src_ip), event.src_port,
-                        Ipv4Addr::from(event.dst_ip), 443
-                    );
+                    let src = ip_from_bytes(&event.src_ip, event.family);
+                    let dst = ip_from_bytes(&event.dst_ip, event.family);
+                    let conn = format!("{}:{} -> {}:{}", src, event.src_port, dst, 443);
                     println!("  {:<45}  {:<40}  {}", conn, sni, backend_str);
                 }
             }
@@ -862,10 +887,10 @@ async fn sync_container_route(docker: &Docker, pin_path: &Path, id: &str, add: b
         }
     };
 
-    let ip: Ipv4Addr = match ip_str.parse() {
+    let ip: IpAddr = match ip_str.parse() {
         Ok(ip) => ip,
         Err(_) => {
-            warn!("container {} has non-IPv4 address: {ip_str}", &id[..12.min(id.len())]);
+            warn!("container {} has invalid IP: {ip_str}", &id[..12.min(id.len())]);
             return;
         }
     };
@@ -885,9 +910,11 @@ async fn sync_container_route(docker: &Docker, pin_path: &Path, id: &str, add: b
         }
         let key = make_route_key(&host);
         if add {
+            let (ip_bytes, family) = ip_to_bytes(IpAddr::from(ip));
             let backend = Backend {
-                ip: u32::from(ip),
+                ip: ip_bytes,
                 port,
+                family,
                 _pad: 0,
             };
             if routes.insert(key, backend, 0).is_ok() {

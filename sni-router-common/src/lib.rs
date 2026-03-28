@@ -1,6 +1,10 @@
 //! Types shared between the eBPF kernel program and the userspace loader.
 //!
 //! Must compile in both `no_std` (eBPF) and `std` (userspace) environments.
+//!
+//! All IP address fields are `[u8; 16]`: IPv4 uses the first 4 bytes
+//! (rest zeroed), IPv6 uses all 16.  A `family` field (4 or 6) indicates
+//! which is in use.
 #![cfg_attr(not(feature = "user"), no_std)]
 
 /// Maximum SNI hostname length we store (RFC 6066 allows up to 255).
@@ -9,41 +13,39 @@ pub const MAX_SNI_LEN: usize = 253;
 /// Fixed-size hostname buffer used as a BPF hash-map key.
 pub const HOSTNAME_KEY_LEN: usize = 256;
 
+/// AF_INET
+pub const FAMILY_V4: u8 = 4;
+/// AF_INET6
+pub const FAMILY_V6: u8 = 6;
+
 // ─── Perf event ──────────────────────────────────────────────────────────────
 
-/// Event emitted via the perf ring buffer each time a TLS ClientHello with an
-/// SNI extension is observed on port 443.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct SniEvent {
-    /// Source IPv4 address (host byte order).
-    pub src_ip: u32,
-    /// Destination IPv4 address (host byte order).
-    pub dst_ip: u32,
-    /// TCP source port (host byte order).
+    pub src_ip: [u8; 16],
+    pub dst_ip: [u8; 16],
+    pub backend_ip: [u8; 16],
     pub src_port: u16,
-    /// Number of valid bytes in `hostname`.
     pub hostname_len: u16,
-    /// Backend IP the connection was routed to (0 if no route matched).
-    pub backend_ip: u32,
-    /// Backend port (0 if no route matched).
     pub backend_port: u16,
-    pub _pad: u16,
-    /// SNI hostname bytes (ASCII, not NUL-terminated).
+    pub family: u8,
+    pub _pad: u8,
     pub hostname: [u8; HOSTNAME_KEY_LEN],
 }
-const _: () = assert!(core::mem::size_of::<SniEvent>() == 276);
+const _: () = assert!(core::mem::size_of::<SniEvent>() == 312);
 
 impl SniEvent {
     #[inline]
     pub fn zeroed() -> Self {
         Self {
-            src_ip: 0,
-            dst_ip: 0,
+            src_ip: [0; 16],
+            dst_ip: [0; 16],
+            backend_ip: [0; 16],
             src_port: 0,
             hostname_len: 0,
-            backend_ip: 0,
             backend_port: 0,
+            family: FAMILY_V4,
             _pad: 0,
             hostname: [0u8; HOSTNAME_KEY_LEN],
         }
@@ -63,57 +65,53 @@ pub struct SniRouteKey {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Backend {
-    /// Destination IPv4 address (host byte order).
-    pub ip: u32,
-    /// Destination port (host byte order).
+    pub ip: [u8; 16],
     pub port: u16,
-    pub _pad: u16,
+    pub family: u8,
+    pub _pad: u8,
 }
-const _: () = assert!(core::mem::size_of::<Backend>() == 8);
+const _: () = assert!(core::mem::size_of::<Backend>() == 20);
 
 // ─── Connection tracking types ───────────────────────────────────────────────
 
-/// Key for the `CONNTRACK` LRU hash map — TCP 4-tuple.
-/// Field order chosen to avoid padding: two u32 then two u16 = 12 bytes.
+/// Key for the `CONNTRACK` LRU hash map — TCP 4/6-tuple.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ConnTrackKey {
-    pub src_ip: u32,
-    pub dst_ip: u32,
+    pub src_ip: [u8; 16],
+    pub dst_ip: [u8; 16],
     pub src_port: u16,
     pub dst_port: u16,
 }
-const _: () = assert!(core::mem::size_of::<ConnTrackKey>() == 12);
+const _: () = assert!(core::mem::size_of::<ConnTrackKey>() == 36);
 
 /// Value for the `CONNTRACK` LRU hash map.
-/// Stores the original destination (before DNAT) and the backend (after DNAT)
-/// so that the egress SNAT program can reverse the rewrite.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ConnTrackEntry {
-    pub orig_dst_ip: u32,
+    pub orig_dst_ip: [u8; 16],
+    pub backend_ip: [u8; 16],
     pub orig_dst_port: u16,
-    pub _pad1: u16,
-    pub backend_ip: u32,
     pub backend_port: u16,
-    pub _pad2: u16,
+    pub family: u8,
+    pub _pad: [u8; 3],
 }
-const _: () = assert!(core::mem::size_of::<ConnTrackEntry>() == 16);
+const _: () = assert!(core::mem::size_of::<ConnTrackEntry>() == 40);
 
 // ─── Sockmap proxy types ─────────────────────────────────────────────────────
 
 /// Key for the `PEER_LOOKUP` map — identifies a socket by its 4-tuple.
-/// All fields are in **host byte order** (the BPF program normalizes from
-/// `__sk_buff`'s mixed byte-order fields before lookup).
+/// IPs stored as raw bytes (network byte order from the kernel).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SockPeerKey {
-    pub local_ip: u32,
-    pub remote_ip: u32,
+    pub local_ip: [u8; 16],
+    pub remote_ip: [u8; 16],
     pub local_port: u32,
     pub remote_port: u32,
+    pub family: u32,
 }
-const _: () = assert!(core::mem::size_of::<SockPeerKey>() == 16);
+const _: () = assert!(core::mem::size_of::<SockPeerKey>() == 44);
 
 // ─── aya::Pod impls (userspace only) ─────────────────────────────────────────
 
