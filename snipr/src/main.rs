@@ -53,6 +53,7 @@ use tokio::{
 
 const HELLO_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_CONNECTIONS: usize = 8192;
 
 // ─── CLI ─────────────────────────────────────────────────────────────────────
@@ -786,9 +787,14 @@ async fn cmd_run(args: RunArgs, pin_path: &Path) -> Result<()> {
             .with_context(|| format!("bind {}", args.listen))?;
         info!("Proxy listening on {} (max {} conns)", args.listen, args.max_connections);
 
+        // Accept loop runs until Ctrl-C.
         tokio::spawn(async move {
             loop {
-                let (stream, addr) = match listener.accept().await {
+                let stream_result = tokio::select! {
+                    r = listener.accept() => r,
+                    _ = signal::ctrl_c() => break,
+                };
+                let (stream, addr) = match stream_result {
                     Ok(v) => v,
                     Err(e) => { warn!("accept: {e}"); continue; }
                 };
@@ -807,11 +813,35 @@ async fn cmd_run(args: RunArgs, pin_path: &Path) -> Result<()> {
                     drop(permit);
                 });
             }
+            // Accept loop exited — listener is dropped, no new connections.
         });
     }
 
     signal::ctrl_c().await?;
-    println!("\nShutting down.");
+
+    let active = ACTIVE_CONNS.load(Ordering::Relaxed);
+    if active > 0 {
+        println!(
+            "\nShutting down — draining {active} active connection(s) ({}s timeout)...",
+            DRAIN_TIMEOUT.as_secs()
+        );
+        let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
+        loop {
+            let n = ACTIVE_CONNS.load(Ordering::Relaxed);
+            if n == 0 {
+                println!("All connections drained.");
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                println!("Drain timeout — {n} connection(s) still active, exiting.");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    } else {
+        println!("\nShutting down.");
+    }
+
     Ok(())
 }
 
