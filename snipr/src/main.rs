@@ -2,7 +2,7 @@
 //!
 //! Usage:
 //!   sudo snipr run --iface lo --proxy --listen 127.0.0.1:443 \
-//!       --route example.com=172.17.0.2:443
+//!       --config /etc/snipr/config.toml
 //!   snipr route add other.org 172.17.0.3:8443
 //!   snipr route del other.org
 //!   snipr route list
@@ -88,7 +88,12 @@ struct RunArgs {
     #[arg(short, long, default_value = "sni-router-ebpf/target/bpfel-unknown-none/release/libsni_router_ebpf.so")]
     bpf: PathBuf,
 
+    /// Config file (TOML).  See example config for format.
+    #[arg(short, long, value_name = "PATH")]
+    config: Option<PathBuf>,
+
     /// Add an SNI route: HOSTNAME=IP:PORT.  Can be specified multiple times.
+    /// Routes from --config and --route are merged (--route wins on conflict).
     #[arg(short = 'r', long = "route", value_name = "HOST=IP:PORT")]
     routes: Vec<String>,
 
@@ -122,6 +127,24 @@ struct RunArgs {
     /// Only show SNI matching this hostname (substring match).
     #[arg(short, long)]
     filter: Option<String>,
+}
+
+// ─── Config file ─────────────────────────────────────────────────────────────
+
+/// TOML config file format:
+///
+/// ```toml
+/// default_route = "172.17.0.2:443"
+///
+/// [routes]
+/// "example.com" = "172.17.0.2:443"
+/// "other.org" = "172.17.0.3:8443"
+/// ```
+#[derive(serde::Deserialize, Default)]
+struct ConfigFile {
+    default_route: Option<String>,
+    #[serde(default)]
+    routes: StdHashMap<String, String>,
 }
 
 #[derive(Subcommand)]
@@ -475,17 +498,28 @@ async fn handle_connection(
 // ─── Run subcommand ──────────────────────────────────────────────────────────
 
 async fn cmd_run(args: RunArgs, pin_path: &Path) -> Result<()> {
+    // ── Load config file (if any) ────────────────────────────────────────
+    let cfg = if let Some(ref path) = args.config {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("read config file {}", path.display()))?;
+        toml::from_str::<ConfigFile>(&text)
+            .with_context(|| format!("parse config file {}", path.display()))?
+    } else {
+        ConfigFile::default()
+    };
+
+    // CLI --default-route wins over config file.
     let default_route = args
         .default_route
         .as_deref()
+        .or(cfg.default_route.as_deref())
         .map(parse_backend_addr)
         .transpose()
-        .context("invalid --default-route")?;
+        .context("invalid default_route")?;
 
     let bpf_bytes = std::fs::read(&args.bpf)
         .with_context(|| format!("Failed to read BPF object: {}", args.bpf.display()))?;
 
-    // Create pin directory and load with map pinning.
     std::fs::create_dir_all(pin_path)
         .with_context(|| format!("create pin dir {}", pin_path.display()))?;
 
@@ -498,16 +532,28 @@ async fn cmd_run(args: RunArgs, pin_path: &Path) -> Result<()> {
         warn!("Failed to initialise BPF logger (non-fatal): {e}");
     }
 
-    // ── Populate initial routes ──────────────────────────────────────────
-    if !args.routes.is_empty() {
+    // ── Populate routes: config file first, then CLI flags (override) ────
+    {
         let mut sni_routes: AyaHashMap<_, SniRouteKey, Backend> = AyaHashMap::try_from(
             bpf.map_mut("SNI_ROUTES")
                 .context("Map 'SNI_ROUTES' not found")?,
         )?;
 
+        // Routes from config file.
+        for (hostname, backend_str) in &cfg.routes {
+            let (ip, port) = parse_backend_addr(backend_str)
+                .with_context(|| format!("config: invalid backend for {hostname}"))?;
+            let host = hostname.to_ascii_lowercase();
+            info!("Route (config): {host} -> {ip}:{port}");
+            let key = make_route_key(&host);
+            let backend = Backend { ip: u32::from(ip), port, _pad: 0 };
+            sni_routes.insert(key, backend, 0)?;
+        }
+
+        // Routes from CLI flags (override config on conflict).
         for route_str in &args.routes {
             let (hostname, ip, port) = parse_route_flag(route_str)?;
-            info!("Route: {} -> {}:{}", hostname, ip, port);
+            info!("Route (cli): {hostname} -> {ip}:{port}");
             let key = make_route_key(&hostname);
             let backend = Backend { ip: u32::from(ip), port, _pad: 0 };
             sni_routes.insert(key, backend, 0)?;
