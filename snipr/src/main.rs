@@ -232,6 +232,30 @@ fn hostname_from_key(key: &SniRouteKey) -> &str {
     std::str::from_utf8(&key.hostname[..len]).unwrap_or("?")
 }
 
+/// Look up a route by exact match, then wildcard (*.suffix).
+fn lookup_route(
+    routes: &AyaHashMap<MapData, SniRouteKey, Backend>,
+    sni: &str,
+) -> Option<(IpAddr, u16)> {
+    // Exact match.
+    let key = make_route_key(sni);
+    if let Ok(b) = routes.get(&key, 0) {
+        return Some((ip_from_bytes(&b.ip, b.family), b.port));
+    }
+    // Wildcard: try *.suffix for each dot position.
+    let mut hostname = sni;
+    for _ in 0..5 {
+        let dot_pos = hostname.find('.')?;
+        let wildcard = format!("*{}", &hostname[dot_pos..]);
+        let key = make_route_key(&wildcard);
+        if let Ok(b) = routes.get(&key, 0) {
+            return Some((ip_from_bytes(&b.ip, b.family), b.port));
+        }
+        hostname = &hostname[dot_pos + 1..];
+    }
+    None
+}
+
 // ─── Route subcommands (operate on pinned maps) ─────────────────────────────
 
 fn open_pinned_routes(pin_path: &Path) -> Result<AyaHashMap<MapData, SniRouteKey, Backend>> {
@@ -501,12 +525,11 @@ async fn handle_connection(
 
     let sni = parse_sni_from_bytes(&hello);
 
-    // Route lookup: try BPF map first, then default.
+    // Route lookup: exact match, then wildcard (*.suffix), then default.
     let (backend_ip, backend_port) = if let Some(ref sni) = sni {
-        let key = make_route_key(sni);
-        match routes.get(&key, 0) {
-            Ok(b) => (ip_from_bytes(&b.ip, b.family), b.port),
-            Err(_) => default_route
+        match lookup_route(routes, sni) {
+            Some((ip, port)) => (ip, port),
+            None => default_route
                 .with_context(|| format!("no route for {sni}"))?,
         }
     } else {

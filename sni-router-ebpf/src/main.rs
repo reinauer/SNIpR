@@ -27,6 +27,7 @@ const TLS_HT_CLIENT_HELLO: u8 = 0x01;
 const TLS_EXT_SNI: u16 = 0x0000;
 const PORT_HTTPS: u16 = 443;
 
+const MAX_WILDCARD_DEPTH: usize = 5;
 const MAX_SESSION_ID_LEN: usize = 32;
 const MAX_CIPHER_SUITE_LEN: usize = 512;
 const MAX_COMP_METHODS_LEN: usize = 8;
@@ -53,6 +54,10 @@ static SOCK_PAIR: SockHash<u32> = SockHash::with_max_entries(65536, 0);
 
 #[map(name = "PEER_LOOKUP")]
 static PEER_LOOKUP: HashMap<SockPeerKey, u32> = HashMap::with_max_entries(65536, 0);
+
+/// Scratch buffer for wildcard route key (avoids 256 bytes on the BPF stack).
+#[map(name = "WC_SCRATCH")]
+static WC_SCRATCH: PerCpuArray<SniRouteKey> = PerCpuArray::with_max_entries(1, 0);
 
 /// Per-CPU counters for observability. Pinned so `snipr stats` can read them.
 #[map(name = "STATS")]
@@ -167,11 +172,13 @@ fn handle_ingress(ctx: &mut TcContext) -> Option<()> {
     }
     stat_inc(STAT_SNI_PARSED);
 
-    // ── Route lookup ─────────────────────────────────────────────────────
+    // ── Route lookup: exact match, then wildcard ────────────────────────
     let route_key = unsafe { &*(event.hostname.as_ptr() as *const SniRouteKey) };
+    let backend_ptr = SNI_ROUTES.get_ptr(route_key)
+        .or_else(|| wildcard_lookup(event));
 
-    if let Some(backend_ptr) = SNI_ROUTES.get_ptr(route_key) {
-        let backend = unsafe { &*backend_ptr };
+    if let Some(bp) = backend_ptr {
+        let backend = unsafe { &*bp };
 
         event.backend_ip = backend.ip;
         event.backend_port = backend.port;
@@ -203,6 +210,53 @@ fn handle_ingress(ctx: &mut TcContext) -> Option<()> {
 
     SNI_EVENTS.output(ctx, event, 0);
     Some(())
+}
+
+/// Try `*.suffix` for each dot position in the hostname.
+/// E.g. for `foo.bar.example.com`, tries `*.bar.example.com`, `*.example.com`, `*.com`.
+#[inline(always)]
+fn wildcard_lookup(event: &SniEvent) -> Option<*const Backend> {
+    let wc_key = unsafe { &mut *WC_SCRATCH.get_ptr_mut(0)? };
+    let hn_len = (event.hostname_len as usize).min(MAX_SNI_LEN);
+    let mut search_from: usize = 0;
+
+    for _ in 0..MAX_WILDCARD_DEPTH {
+        // Find next dot.
+        let mut dot_pos: usize = 0;
+        let mut found = false;
+        for j in 0..MAX_SNI_LEN {
+            let pos = search_from + j;
+            if pos >= hn_len {
+                break;
+            }
+            if event.hostname[pos] == b'.' {
+                dot_pos = pos;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            break;
+        }
+
+        // Build key: "*" + hostname[dot_pos..hn_len]
+        wc_key.hostname = [0u8; HOSTNAME_KEY_LEN];
+        wc_key.hostname[0] = b'*';
+        let suffix_len = hn_len - dot_pos;
+        for k in 0..MAX_SNI_LEN {
+            if k >= suffix_len {
+                break;
+            }
+            wc_key.hostname[1 + k] = event.hostname[dot_pos + k];
+        }
+
+        if let Some(ptr) = SNI_ROUTES.get_ptr(wc_key) {
+            return Some(ptr);
+        }
+
+        search_from = dot_pos + 1;
+    }
+    None
 }
 
 // ─── Egress entry point ──────────────────────────────────────────────────────
